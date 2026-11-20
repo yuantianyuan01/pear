@@ -21,7 +21,8 @@ class FakeTool:
     async def step(self, episode, action: dict) -> tuple[str, dict]:
         self.calls += 1
         done = self.calls >= self.done_at
-        return "the observation", {"actions": [[0.0] * 7], "rewards": [float(done)], "done": done}
+        result = {"actions": [[0.0] * 7], "rewards": [float(done)], "done": done, "state": None}
+        return "the observation", {**result, "outcome": "done" if done else "reached", "executed": 1}
 
 
 class EpisodeHarness:
@@ -32,6 +33,7 @@ class EpisodeHarness:
         self.loop.tool = FakeTool(done_at)
         self.loop.episode = Episode({"suite": "libero_10", "task_id": 0, "trial_id": 0})
         self.loop.end_reason = None
+        self.loop.turns = []
         self.loop._resume_generating = self.resume
         self.agent_data = types.SimpleNamespace(
             metrics={}, tool_calls=[types.SimpleNamespace(arguments=json.dumps({}))]
@@ -41,7 +43,12 @@ class EpisodeHarness:
         return AgentState.GENERATING
 
     def run(self, actions: int) -> list[AgentState]:
-        return [asyncio.run(self.loop._handle_processing_tools_state(self.agent_data)) for _ in range(actions)]
+        states = []
+        for _ in range(actions):
+            self.loop.turns.append({})  # the turn the generation before each action records
+            states.append(asyncio.run(self.loop._handle_processing_tools_state(self.agent_data)))
+
+        return states
 
 
 def test_only_the_environment_ends_an_episode_however_many_actions_it_takes():

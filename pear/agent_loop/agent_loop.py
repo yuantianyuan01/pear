@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import datetime
+import hashlib
 import json
 import os
 import time
 from typing import Any
+
+import numpy as np
 
 from pear.agent_loop.episode import EndReason, Episode
 from pear.agent_loop.protocol import InvalidAction
@@ -29,6 +33,8 @@ class PearAgentLoop(ToolAgentLoop):
     # restarts of a trajectory whose environment state was lost (its environment process crashed): a third lost run
     # in a row fails the trajectory (and so its group)
     MAX_RESTARTS = 2
+    # under the run directory: the trajectory dump, a JSON line per dumped episode in episodes-<host>-<pid>.jsonl
+    DUMP_DIR_NAME = "trajectories"
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -38,6 +44,19 @@ class PearAgentLoop(ToolAgentLoop):
         self.response_budget: int | None = None  # the trajectory's response tokens (run): its tool's, else the run's
         self.episode: Episode | None = None  # created when a run of the trajectory starts (run)
         self.end_reason: EndReason | None = None  # how the episode ended, once it has
+        self.seen_state: dict[str, dict[str, float]] | None = None  # the robot's state the model's next turn reads
+        # the episode's turns as the trajectory dump writes them, each with its generated tokens (a turn's text once
+        # the episode is dumped)
+        self.turns: list[dict[str, Any]] = []
+        # the token that closes a turn's thinking: the family's parser's THINK_END, one token of the model's vocabulary
+        # (an unknown token converts to the tokenizer's unknown one, or to None); a family without THINK_END does not
+        # think, and has none
+        self.think_end_id: int | None = None
+        think_end = self.tool_parser.THINK_END
+        if think_end is not None:
+            self.think_end_id = self.tokenizer.convert_tokens_to_ids(think_end)
+            if self.think_end_id is None or self.tokenizer.convert_ids_to_tokens(self.think_end_id) != think_end:
+                raise ValueError(f"the parser's THINK_END {think_end!r} is no token of the tokenizer's vocabulary")
 
     async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
         # the row's tool (EpisodeDataset), the only one verl's run then parses the answers for
@@ -53,6 +72,7 @@ class PearAgentLoop(ToolAgentLoop):
         # trajectory starts over in a new episode, the lost run discarded
         for restart in range(self.MAX_RESTARTS + 1):
             self.episode, self.end_reason = Episode(json.loads(kwargs["extra_info"]["env"])), None
+            self.turns = []
             try:
                 output = await super().run(sampling_params, **kwargs)
                 break
@@ -80,9 +100,19 @@ class PearAgentLoop(ToolAgentLoop):
         # the episode's record for the val dumps and the evaluation's records, as a dict (verl ships extra_fields as
         # JSON); written only now: verl takes an empty extra_fields as the mark of the first generation
         output.extra_fields["episode"] = self.episode.record()
+        # each turn's generated tokens and those of its thinking, which the trainer's metrics reduce over a step's batch
+        # (PearTrainerMixin.turn_token_metrics)
+        output.extra_fields["turn_tokens"] = {
+            "generated": [turn["gen_tokens"] for turn in self.turns],
+            "thinking": [turn["think_tokens"] for turn in self.turns],
+        }
 
+        # the episode's end on this host's clock, with its zone: a resumed run plays again the sessions that ended after
+        # its checkpoint, whose two episodes it tells apart and orders
+        ended_at = datetime.datetime.now().astimezone().isoformat()
         # uid is the prompt's id, shared by the n trajectories of a group; global_steps is the training step (both from
         # verl's batch)
+        # episode_uid is the Episode's own, by which the turn log and the call log name it
         record = {
             "env": self.episode.env_args,
             "task": self.tool.env_class.task_name(self.episode.env_args),
@@ -92,14 +122,62 @@ class PearAgentLoop(ToolAgentLoop):
             "num_chunks": self.episode.num_chunks,
             "executed_steps": len(self.episode.actions),
             "uid": kwargs["uid"],
+            "episode_uid": self.episode.uid,
             "step": int(kwargs["global_steps"]),
             "validation": validation,
+            "ended_at": ended_at,
         }
         logger.warning("EPISODE_END %s", record)
         if not validation:  # to the tracker of the launch, which runs in the run's directory
             ProgressTracker.report_trajectory(self.config.run_dir, record)
 
+        if self.dumps_group(kwargs["uid"], validation, float(self.config.trajectory_dump.group_fraction)):
+            # the policy versions are the replicas' weights (the trainer's step that made them) at the episode's first
+            # and last token: a turn interrupted by a weight sync resumes on the next version
+            dump = {
+                "validation": validation,
+                "step": int(kwargs["global_steps"]),
+                "min_policy_version": output.extra_fields["min_global_steps"],
+                "max_policy_version": output.extra_fields["max_global_steps"],
+                "uid": kwargs["uid"],
+                "session_id": int(kwargs["session_id"]),
+                "ended_at": ended_at,
+                "episode_uid": self.episode.uid,
+                "env": self.episode.env_args,
+                "success": self.episode.success,
+                "done": self.episode.done,
+                "end_reason": self.end_reason.value,
+                "num_turns": len(self.turns),
+                "executed_steps": len(self.episode.actions),
+                "turns": self.turns,
+            }
+            await self.loop.run_in_executor(None, self._write_dump, dump)
+
         return output
+
+    @staticmethod
+    def dumps_group(uid: str, validation: bool, group_fraction: float) -> bool:
+        """Whether the trajectory dump writes the episodes of the prompt group ``uid``: none at a group_fraction of 0;
+        above it every validation episode, and a training group whose uid hashes below the fraction (the same answer in
+        every process for the group's n trajectories, a resumed run's included)."""
+        if group_fraction <= 0:
+            return False
+
+        uid_hash = int.from_bytes(hashlib.sha256(uid.encode()).digest()[:8], "big")
+
+        return validation or uid_hash < group_fraction * 2**64
+
+    def _write_dump(self, dump: dict[str, Any]) -> None:
+        """Writes a dumped episode as one JSON line in <run_dir>/trajectories/episodes-<host>-<pid>.jsonl, each turn's
+        tokens decoded as its text (thinking and answer); called off the event loop."""
+        try:  # a diagnostic: it never ends an episode
+            for turn in dump["turns"]:
+                turn["text"] = self.tokenizer.decode(turn.pop("token_ids"))
+            directory = os.path.join(self.config.run_dir, self.DUMP_DIR_NAME)
+            os.makedirs(directory, exist_ok=True)
+            append_line(os.path.join(directory, f"episodes-{host_pid()}.jsonl"), json.dumps(dump))
+        except Exception as exc:
+            logger.warning("trajectory dump failed: %r", exc)
 
     async def _handle_pending_state(self, agent_data: AgentData, sampling_params: dict[str, Any]) -> AgentState:
         """Opens the episode and builds the system and first user message from its initial observation."""
@@ -110,6 +188,7 @@ class PearAgentLoop(ToolAgentLoop):
 
         # the initial observation: the task instruction and the first frames
         content, result = await self.tool.open(self.episode)
+        self.seen_state = result["state"]
 
         agent_data.image_data = []
         self._add_messages(
@@ -137,7 +216,35 @@ class PearAgentLoop(ToolAgentLoop):
         await super()._handle_generating_state(
             agent_data, {**sampling_params, "max_tokens": max_tokens}, ignore_termination
         )
-        await self._log_turn(agent_data)
+        # the turn's text, which the turn log writes
+        text = await self.loop.run_in_executor(None, self.tokenizer.decode, agent_data.response_ids)
+        self._log_turn(text)
+        token_ids = np.asarray(agent_data.response_ids, dtype=np.int32)
+        # the turn's thinking: its tokens before the last </think>, after which the parser reads the answer; all of
+        # them for a turn that never closed it (as one the budget cut); none in a family that does not think
+        if self.think_end_id is None:
+            think_tokens = 0
+        else:
+            think_ends = np.flatnonzero(token_ids == self.think_end_id)
+            think_tokens = int(think_ends[-1]) if think_ends.size else len(token_ids)
+        # what the trajectory dump writes of the turn, its action and what the action did filled in as they come; the
+        # turn's policy version is the replicas' weights at its last token (verl keeps the episode's latest)
+        self.turns.append(
+            {
+                "turn": len(self.turns),
+                "policy_version": agent_data.extra_fields["max_global_steps"],
+                "obs_steps": len(self.episode.actions),  # native steps executed before the observation it answers
+                "state": self.seen_state,
+                "gen_tokens": len(token_ids),
+                "think_tokens": think_tokens,
+                "action": None,
+                "parse_failure": None,
+                "outcome": None,
+                "executed": 0,
+                "native_actions": [],
+                "token_ids": token_ids,
+            }
+        )
 
         # the state the base class returned is not used: the turn's outcome is read from what it left, in this order
         if len(agent_data.response_mask) >= self.response_budget:  # this turn used up the episode's token budget
@@ -154,6 +261,7 @@ class PearAgentLoop(ToolAgentLoop):
                     str(exc),
                     exc.answer[-self.LOG_TAIL_CHARS :],
                 )
+                self.turns[-1]["parse_failure"] = str(exc)
                 self.end_reason = EndReason.PARSE
                 return AgentState.TERMINATED
 
@@ -162,14 +270,18 @@ class PearAgentLoop(ToolAgentLoop):
     async def _handle_processing_tools_state(self, agent_data: AgentData) -> AgentState:
         with simple_timer("tool_calls", agent_data.metrics):
             action = json.loads(agent_data.tool_calls[0].arguments)
+            self.turns[-1]["action"] = action
             try:
                 content, result = await self.tool.step(self.episode, action)
             except InvalidAction as exc:  # the block is not a valid action: the tool's reason
                 logger.warning("PARSE_FAILURE env=%s error=%r", self.episode.env_args, str(exc))
+                self.turns[-1]["parse_failure"] = str(exc)
                 self.end_reason = EndReason.PARSE
                 return AgentState.TERMINATED
 
         self.episode.update(result)
+        self.seen_state = result["state"]
+        self.turns[-1].update(outcome=result["outcome"], executed=result["executed"], native_actions=result["actions"])
 
         if self.episode.done:
             self.end_reason = EndReason.ENV
@@ -181,15 +293,14 @@ class PearAgentLoop(ToolAgentLoop):
         # verl's are those of the tools the row selects (extra_info.tool_selection): a prompt of PEAR's renders none
         return []
 
-    async def _log_turn(self, agent_data: AgentData) -> None:
-        """Writes the turn the model just generated as one JSON line in $PEAR_LOG_DIR/turns_<host>-<pid>.jsonl: the
-        episode's uid and env args, the turn and the text."""
+    def _log_turn(self, text: str) -> None:
+        """Writes the turn the model just generated, its ``text``, as one JSON line in
+        $PEAR_LOG_DIR/turns_<host>-<pid>.jsonl: the episode's uid and env args, the turn and the text."""
         # the reasoning can be read while the episodes run; the val dump has it only at the end of a validation
         if os.environ.get("PEAR_LOG_TURNS") == "0":  # PEAR_LOG_TURNS='0' in the workers' environment turns it off
             return
 
         try:  # a diagnostic: it never ends an episode
-            text = await self.loop.run_in_executor(None, self.tokenizer.decode, agent_data.response_ids)
             record = {
                 "time": round(time.time(), 1),
                 "uid": self.episode.uid,

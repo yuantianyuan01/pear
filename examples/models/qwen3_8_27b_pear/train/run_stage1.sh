@@ -31,6 +31,9 @@ TOOL_CONFIG=${TOOL_CONFIG:-$ROOT/pear/envs/libero/configs/tool_config.yaml}
 EPISODES=${EPISODES:-$ROOT/pear/envs/libero/configs/libero_gso_all.json}
 # the validation's episodes, comma-separated too: by default libero_goal's trials 40-49
 VAL_EPISODES=${VAL_EPISODES:-$ROOT/pear/envs/libero/configs/libero_goal_val.json}
+# the share of the prompt groups whose episodes are written whole, a JSON line each, to RUN/trajectories; above 0 every
+# validation episode is written too (0: none)
+DUMP_FRACTION=${DUMP_FRACTION:-0}
 # upper bounds: a run ends when you stop it
 STEPS=${STEPS:-1000}
 EPOCHS=${EPOCHS:-100}
@@ -94,6 +97,7 @@ TRAINER_ARGS=(
   trainer.n_gpus_per_node="$GPUS_PER_NODE"
   trainer.nnodes="$TRAINER_NNODES"
   trainer.validation_data_dir="$RUN/val_dumps"
+  trajectory_dump.group_fraction="$DUMP_FRACTION"
   trainer.total_training_steps="$STEPS"
   trainer.total_epochs="$EPOCHS"
   trainer.logger="$LOGGER"

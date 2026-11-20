@@ -7,6 +7,7 @@ from omegaconf import DictConfig, OmegaConf
 
 import verl.trainer.config
 from pear.eval.embodied import EmbodiedEvaluation
+from pear.monitor.progress_tracker import ProgressTracker
 from pear.trainer import main as trainer_main
 from pear.trainer import runner
 from pear.trainer.main import Training
@@ -68,6 +69,7 @@ EVERY_RUN_OVERRIDES = [
     # the run's directory, which a recipe gives, and the workers' paths the config takes from it
     "+run_dir='???'",
     "+run_sizes={sessions_per_replica: null, seqs_per_session: 2, seqs_per_agent_worker: 8}",
+    "+trajectory_dump={group_fraction: 0.0}",
     "+ray_kwargs.ray_init.runtime_env.env_vars.WANDB_DIR=${run_dir}",
     "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_LOG_DIR=${run_dir}/sim",
     "+ray_kwargs.ray_init.runtime_env.env_vars.TENSORBOARD_DIR=${run_dir}/tensorboard",
@@ -115,6 +117,7 @@ TRAINING_OVERRIDES = [
     "trainer.save_freq=1",
     "trainer.max_actor_ckpt_to_keep=2",
     "trainer.v1.separate_async.num_warmup_batches=0",
+    "trainer.v1.colocate_async.num_warmup_batches=0",
 ]
 # What pear/configs/embodied.yaml adds for an evaluation; the step of the evaluated checkpoint, which the config
 # declares without a value, is a recipe's to give.
@@ -129,7 +132,18 @@ EVALUATION_OVERRIDES = [
     "+trainer.eval_step=7",
 ]
 # the part of a run's config its runner reads
-RUN_CONFIG = {"transfer_queue": {"enable": False}, "actor_rollout_ref": {"rollout": {"name": "vllm"}}}
+RUN_CONFIG = {
+    "run_dir": "/runs/a_run",
+    "transfer_queue": {"enable": False},
+    "actor_rollout_ref": {"rollout": {"name": "vllm", "n": 8}},
+}
+LIBERO_CONFIGS = REPO / "pear" / "envs" / "libero" / "configs"
+# a run's episodes and the tool that plays them, as a recipe gives them
+EPISODE_OVERRIDES = [
+    f"data.train_files=[{LIBERO_CONFIGS / 'libero_gso_all.json'}]",
+    f"data.val_files=[{LIBERO_CONFIGS / 'libero_goal_val.json'}]",
+    f"actor_rollout_ref.rollout.multi_turn.tool_config_path={LIBERO_CONFIGS / 'tool_config.yaml'}",
+]
 
 
 class Composition:
@@ -179,7 +193,7 @@ class FakeTrainer:
         self.logger = FakeTracking(events)
 
     def init(self) -> None:
-        self.events.append("init")
+        self.events.append(f"init with {self.progress_tracker}")  # the runner's, as its trainer loads
 
     def fit(self, agent_loop_manager) -> None:
         self.events.append(f"fit {agent_loop_manager}")
@@ -261,7 +275,7 @@ def test_an_entry_point_gives_ray_the_run_s_paths_for_the_workers_as_plain_value
     # a training's checks of its actor's sizes, which need a recipe's values
     monkeypatch.setattr(trainer_main, "validate_config", lambda **arguments: None)
     monkeypatch.setattr(trainer_main, "auto_set_device", lambda config: None)
-    config = Composition.config(REPO / config_dir, name, [*overrides, "run_dir=/runs/a_run"])
+    config = Composition.config(REPO / config_dir, name, [*overrides, *EPISODE_OVERRIDES, "run_dir=/runs/a_run"])
 
     with pytest.raises(RayStarted) as launch:
         entry_class(config).run()
@@ -280,6 +294,12 @@ def events(monkeypatch):
     """What a run does, in order, recorded by the fakes; verl's logging setup and the config's print left out."""
     events = []
     monkeypatch.setattr(runner, "tq", FakeTransferQueue(events))
+
+    def claim(run_dir: str, rollout_n: int) -> str:
+        events.append(f"claim {run_dir} {rollout_n}")
+        return "the launch's progress tracker"
+
+    monkeypatch.setattr(runner.ProgressTracker, "claim", staticmethod(claim))
     monkeypatch.setattr(runner, "configure_verl_logging", lambda: None)
     monkeypatch.setattr(runner, "pprint", lambda config: None)
 
@@ -297,7 +317,29 @@ def test_a_run_initializes_fits_and_always_cancels_the_rollout_finishes_tracking
         FakeRunner(events, fails).run(config)
 
     assert config.transfer_queue.enable
-    assert events == ["tq.init", "trainer", "init", "fit manager", "cancel", f"finish {int(fails)}", "tq.close"]
+    # the launch's progress tracker before anything is loaded
+    assert events == [
+        "claim /runs/a_run 8",
+        "tq.init",
+        "trainer",
+        "init with the launch's progress tracker",
+        "fit manager",
+        "cancel",
+        f"finish {int(fails)}",
+        "tq.close",
+    ]
+
+
+def test_a_second_launch_of_a_run_ends_at_its_progress_tracker_before_it_loads_anything(monkeypatch, events):
+    def claim(run_dir: str, rollout_n: int) -> None:
+        raise ValueError(f"The name {ProgressTracker.actor_name(run_dir)} (namespace=pear) is already taken.")
+
+    monkeypatch.setattr(runner.ProgressTracker, "claim", staticmethod(claim))
+
+    with pytest.raises(ValueError, match="already taken"):
+        FakeRunner(events, fails=False).run(OmegaConf.create(RUN_CONFIG))
+
+    assert events == []
 
 
 def test_a_run_whose_rollout_builds_another_replica_does_not_start(monkeypatch, events):

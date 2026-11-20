@@ -14,6 +14,12 @@ run_sizes:
   # decoding slots per session a replica holds on average: a replica's share of the sessions drifts above the mean
   seqs_per_session: 2
   seqs_per_agent_worker: 8  # decoding slots per agent-loop process (templating, image processing, the calls)
+# The episodes the agent loop writes whole, one JSON line each (its turns' texts, actions, states and native actions),
+# to <run_dir>/trajectories/episodes-<host>-<pid>.jsonl (pear/agent_loop/agent_loop.py)
+trajectory_dump:
+  # the share of the training's prompt groups dumped, every trajectory of a group, chosen by a hash of its uid; above 0
+  # every validation episode is dumped too. 0: none
+  group_fraction: 0.0
 
 algorithm:
   adv_estimator: grpo  # a sample's advantage within its group: no critic

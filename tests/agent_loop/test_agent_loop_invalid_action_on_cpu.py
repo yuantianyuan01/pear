@@ -42,6 +42,7 @@ def loop(tmp_path, monkeypatch) -> PearAgentLoop:
     loop.tool = EnvironmentTool({"env_class": "pear.envs.libero.env.LiberoEnv", "log_dir": str(tmp_path)})
     loop.episode = Episode(ENV_ARGS)
     loop.end_reason = None
+    loop.turns = [{"action": None, "parse_failure": None}]  # the turn whose answer is the json block
 
     return loop
 
@@ -58,6 +59,10 @@ def test_an_invalid_action_ends_the_episode_as_a_parse_failure_with_the_tool_s_r
 
     assert (state, loop.end_reason) == (AgentState.TERMINATED, EndReason.PARSE)
     assert caplog.messages == [f"PARSE_FAILURE env={ENV_ARGS} error={reason!r}"]
+    # the trajectory dump's turn: the block as it was parsed (as JSON text: a NaN equals no NaN), and the reason it is
+    # no action
+    [turn] = loop.turns
+    assert (json.dumps(turn["action"]), turn["parse_failure"]) == (json.dumps(action), reason)
     # the answer is no action of the episode: nothing of it is accounted, and the call log has no line of it
     episode = loop.episode
     assert (episode.num_chunks, episode.actions, episode.chunk_rewards) == (0, [], [])

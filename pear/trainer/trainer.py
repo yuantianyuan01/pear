@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import ray
 import transfer_queue as tq
 from omegaconf import DictConfig
@@ -130,6 +131,7 @@ class PearTrainerMixin(SessionCapMixin):
 
     # verl's in-flight statuses and the one of a restored group still waiting for room under the session cap
     INFLIGHT_PROMPT_STATUSES = (*PPOTrainer.INFLIGHT_PROMPT_STATUSES, PearReplayBuffer.QUEUED_STATUS)
+    ERROR_KEY_LIMIT = 5  # trajectories an error names at most
 
     def __init__(self, config: DictConfig) -> None:
         # trainer.v1.trainer_mode names the verl trainer whose config a run reads: the one this trainer extends
@@ -143,6 +145,8 @@ class PearTrainerMixin(SessionCapMixin):
         super().__init__(config)
         # restored in-flight prompt groups the refill sends first, under the session cap
         self._reissue_queue: list[RestoredGroup] = []
+        # the trajectories the transfer queue held at the checkpoint this launch resumed from (_load_checkpoint)
+        self._restored_keys: set[str] = set()
         # the launch's progress tracker, which the runner claimed as the launch began (PearTaskRunner.run)
         self.progress_tracker: ray.actor.ActorHandle | None = None
 
@@ -151,6 +155,12 @@ class PearTrainerMixin(SessionCapMixin):
         # (its restored groups', its warmup's, its steps'), the first in the window of its first step
         ProgressTracker.begin_launch(self.progress_tracker, self.global_steps + 1)
         super().fit(agent_loop_manager)
+
+    def _load_checkpoint(self) -> None:
+        super()._load_checkpoint()
+        # the trajectories the checkpoint's transfer queue holds, which an earlier launch's agent loops stored
+        items = tq.kv_list(partition_id="train").get("train", {})
+        self._restored_keys = {key for key, tag in items.items() if not tag.get("is_prompt", False)}
 
     def _reissue_prompt_groups(self, inflight_uids: list[str], items: dict[str, dict], partition_id: str) -> int:
         """Run the sessions that checkpointed in-flight prompt groups had not stored, under the session cap when one is
@@ -310,8 +320,8 @@ class PearTrainerMixin(SessionCapMixin):
         self, batch: KVBatchMeta, metrics: dict, timing_raw: dict, global_steps: int, epoch: int
     ) -> None:
         """verl's metrics of the step with PEAR's: the rollout of the episodes that ended since the previous step was
-        logged, as the progress panel counts them (rollout/*, pear.monitor.rollout_window.window_stats), and the run's
-        nodes (training/nnodes)."""
+        logged, as the progress panel counts them (rollout/*, pear.monitor.rollout_window.window_stats), the generation
+        per assistant turn of the batch's trajectories (turn_token_metrics) and the run's nodes (training/nnodes)."""
         super()._compute_metrics(batch, metrics, timing_raw, global_steps, epoch)
 
         # the step's window ends here: an episode that ends from now on is the next step's
@@ -332,8 +342,57 @@ class PearTrainerMixin(SessionCapMixin):
         for reason, count in {**{reason.value: 0 for reason in EndReason}, **stats["end_reason"]}.items():
             metrics[f"rollout/end_reason/{reason}"] = count
 
+        # the batch's trajectories, without its padding rows (verl's copies of one of them)
+        keys = [key for key, tag in zip(batch.keys, batch.tags, strict=True) if not tag.get("is_padding", False)]
+        data = tq.kv_batch_get(keys=keys, partition_id=batch.partition_id, select_fields=["extra_fields"])
+        extra_fields = data.pop("extra_fields").tolist()
+        # a trajectory this launch restored from its checkpoint may come from an agent loop that did not count its
+        # turns' tokens; every other carries them
+        missing_keys = [key for key, fields in zip(keys, extra_fields, strict=True) if "turn_tokens" not in fields]
+        unrestored_keys = [key for key in missing_keys if key not in self._restored_keys]
+        if unrestored_keys:
+            raise ValueError(
+                f"{len(unrestored_keys)} trajectories of the batch carry no turn_tokens and were not restored from the "
+                f"checkpoint: {unrestored_keys[: self.ERROR_KEY_LIMIT]}"
+            )
+        if missing_keys:
+            logger.warning(
+                "%d of the batch's %d trajectories, restored from the checkpoint, carry no turn_tokens: the generation "
+                "metrics leave them out",
+                len(missing_keys),
+                len(keys),
+            )
+        turn_tokens = [fields["turn_tokens"] for fields in extra_fields if "turn_tokens" in fields]
+        if turn_tokens:
+            metrics.update(self.turn_token_metrics(turn_tokens))
+
         # a series of runs resumed on another number of nodes shows where it changed
         metrics["training/nnodes"] = self.config.trainer.nnodes
+
+    @staticmethod
+    def turn_token_metrics(turn_tokens: list[dict[str, list[int]]]) -> dict[str, float]:
+        """The generation of a batch's trajectories, from the turn_tokens of each (PearAgentLoop.run): the generated and
+        the thinking tokens of an assistant turn, mean and median over the batch's turns; the thinking of the first
+        turns and of the later ones; the share of the turns that never closed their thinking, every token of which
+        counts as thinking; and the assistant turns of a trajectory."""
+        generated = np.array([n for tokens in turn_tokens for n in tokens["generated"]])
+        thinking = np.array([n for tokens in turn_tokens for n in tokens["thinking"]])
+        later_thinking = [n for tokens in turn_tokens for n in tokens["thinking"][1:]]
+        metrics = {
+            "training/turn_tokens/generated/mean": float(generated.mean()),
+            "training/turn_tokens/generated/median": float(np.median(generated)),
+            "training/turn_tokens/thinking/mean": float(thinking.mean()),
+            "training/turn_tokens/thinking/median": float(np.median(thinking)),
+            "training/turn_tokens/thinking/first_turn/mean": float(
+                np.mean([tokens["thinking"][0] for tokens in turn_tokens])
+            ),
+            "training/turn_tokens/thinking/unclosed_frac": float((thinking == generated).mean()),
+            "training/assistant_turns/mean": float(np.mean([len(tokens["generated"]) for tokens in turn_tokens])),
+        }
+        if later_thinking:  # none in a batch of one-turn episodes
+            metrics["training/turn_tokens/thinking/later_turns/mean"] = float(np.mean(later_thinking))
+
+        return metrics
 
     def _reissue_groups(self, restored_groups: list[RestoredGroup], partition_id: str = "train") -> None:
         """Dispatch the sessions restored prompt groups have yet to run, one batch per dispatch step."""
