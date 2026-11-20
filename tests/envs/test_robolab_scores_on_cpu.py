@@ -17,9 +17,9 @@ CupsTask,complex,90,"counting, sorting, an attribute of no axis"
 
 
 class Run:
-    """A run directory as the scores read it: the tool's calls (sim/actions_<pid>.jsonl), the agent loop's ends of its
-    episodes (train.log), the evaluation's records as it writes them (val_dumps/eval_<step>.jsonl) and, once every
-    episode is recorded, its summary (val_dumps/eval_<step>_summary.json)."""
+    """A run directory as the scores read it: the tool's calls (sim/actions_<host>-<pid>.jsonl), the agent loop's ends
+    of its episodes (train.log), the evaluation's records as it writes them (val_dumps/eval_<step>.jsonl) and, once
+    every episode is recorded, its summary (val_dumps/eval_<step>_summary.json)."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -44,7 +44,7 @@ class Run:
         ]
         calls[-1].update(env_end_reason=env_end_reason, subtask_score=subtask_score)
 
-        with (self.path / "sim" / "actions_1.jsonl").open("a") as log:
+        with (self.path / "sim" / "actions_node1-7.jsonl").open("a") as log:
             log.writelines(json.dumps(call) + "\n" for call in calls)
 
     def end(self, task: str, action_n: int, end_reason: str, success: bool, line_n: int = 1) -> None:

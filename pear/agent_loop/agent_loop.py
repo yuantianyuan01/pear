@@ -12,6 +12,7 @@ from pear.monitor.progress_tracker import ProgressTracker
 from pear.sim.env import EpisodeLost
 from pear.utils.file_utils import append_line
 from pear.utils.logging_utils import get_logger
+from pear.utils.system_utils import host_pid
 from verl.experimental.agent_loop.agent_loop import AgentLoopOutput
 from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
 from verl.utils.profiler import simple_timer
@@ -176,8 +177,8 @@ class PearAgentLoop(ToolAgentLoop):
         return []
 
     async def _log_turn(self, agent_data: AgentData) -> None:
-        """Writes the turn the model just generated as one JSON line in $PEAR_LOG_DIR/turns_<pid>.jsonl: the episode's
-        uid and env args, the turn and the text."""
+        """Writes the turn the model just generated as one JSON line in $PEAR_LOG_DIR/turns_<host>-<pid>.jsonl: the
+        episode's uid and env args, the turn and the text."""
         # the reasoning can be read while the episodes run; the val dump has it only at the end of a validation
         if os.environ.get("PEAR_LOG_TURNS") == "0":  # PEAR_LOG_TURNS='0' in the workers' environment turns it off
             return
@@ -191,7 +192,7 @@ class PearAgentLoop(ToolAgentLoop):
                 "turn": self.episode.num_chunks,
                 "text": text,
             }
-            append_line(os.path.join(os.environ["PEAR_LOG_DIR"], f"turns_{os.getpid()}.jsonl"), json.dumps(record))
+            append_line(os.path.join(os.environ["PEAR_LOG_DIR"], f"turns_{host_pid()}.jsonl"), json.dumps(record))
         except Exception as exc:
             logger.warning("turn log failed: %r", exc)
 

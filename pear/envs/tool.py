@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import pkgutil
 import time
 from pathlib import Path
@@ -14,6 +13,7 @@ from pear.agent_loop.protocol import JsonBlockProtocol
 from pear.sim.env import BaseEnv
 from pear.sim.schemas import EnvResult
 from pear.utils.file_utils import append_line
+from pear.utils.system_utils import host_pid
 from verl.tools.base_tool import BaseTool
 from verl.tools.schemas import OpenAIFunctionParametersSchema, OpenAIFunctionSchema, OpenAIFunctionToolSchema
 from verl.utils.import_utils import resolve_config_path
@@ -35,7 +35,7 @@ class EnvironmentTool(BaseTool):
         # the driver); the loop's episodes run on its client
         self.env_class: type[BaseEnv] = pkgutil.resolve_name(config["env_class"])  # the family's facts and simulator
         self.client = pkgutil.resolve_name(self.env_class.CLIENT_CLASS_PATH)(self.env_class)  # its kind's client
-        self.log_path = Path(str(config["log_dir"])) / f"actions_{os.getpid()}.jsonl"
+        self.log_path = Path(str(config["log_dir"])) / f"actions_{host_pid()}.jsonl"
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
 
         super().__init__(config, tool_schema)
@@ -89,8 +89,8 @@ class EnvironmentTool(BaseTool):
         await self.client.close(episode.uid)
 
     def _log_call(self, episode: Episode, steps_before: int, action: Any, result: EnvResult, duration_s: float) -> None:
-        """Writes one JSON line per call in log_dir/actions_<pid>.jsonl: the episode's uid and env args, the native
-        actions before the call, the action, what it did and how long the call took (the wait for its simulator
+        """Writes one JSON line per call in log_dir/actions_<host>-<pid>.jsonl: the episode's uid and env args, the
+        native actions before the call, the action, what it did and how long the call took (the wait for its simulator
         included)."""
         # the episodes can be read while they run; the val dump comes only at the end of a validation. The uid tells
         # apart the calls of a task's concurrent episodes (the val dump's extra_fields.episode.uid)

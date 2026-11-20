@@ -19,6 +19,7 @@ from ray.exceptions import GetTimeoutError
 from pear.sim.env import BaseEnv, EpisodeLost, StatefulEnv
 from pear.sim.schemas import ServerContext
 from pear.utils.ray_utils import ON_RAY_HEAD
+from pear.utils.system_utils import host_pid
 
 
 class ProcessState(Enum):
@@ -40,7 +41,7 @@ class Server:
 
     def __init__(self, env_class: type[BaseEnv], config: dict) -> None:
         self.env_class = env_class  # Ray passes it by its module and name: the family's packages are present here
-        self.name = f"{socket.gethostname()}-{os.getpid()}"  # the run's servers share a log_dir: host and pid name it
+        self.name = host_pid()  # the run's servers share a log_dir: host and pid name it
         self.log_dir = Path(str(config["log_dir"])) / self.name  # its own log and its processes'
         self.log_dir.mkdir(parents=True, exist_ok=True)
 

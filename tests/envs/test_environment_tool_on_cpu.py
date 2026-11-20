@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 
 import pytest
 from PIL import Image
@@ -16,6 +15,7 @@ from pear.envs.robodojo.env import RoboDojoEnv
 from pear.envs.robolab.env import RoboLabEnv
 from pear.envs.tool import EnvironmentTool
 from pear.sim.env import BaseEnv, EpisodeLost
+from pear.utils.system_utils import host_pid
 
 ENVS = [LiberoEnv, LiberoPlusEnv, LiberoProEnv, RoboDojoEnv, RoboLabEnv]
 # env args with what every family's task name reads
@@ -83,7 +83,7 @@ class TrajectoryHarness:
             {"env_class": f"{env_class.__module__}.{env_class.__qualname__}", "log_dir": str(tmp_path)}
         )
         self.zero = {part: dict.fromkeys(quantities, 0.0) for part, quantities in env_class.SCHEMA.items()}
-        self.log = tmp_path / f"actions_{os.getpid()}.jsonl"
+        self.log = tmp_path / f"actions_{host_pid()}.jsonl"  # this process's, by its host and pid
 
     def play(self, *actions) -> list[tuple]:
         """The answers to the open of a new episode of ENV_ARGS and to ``actions``."""
