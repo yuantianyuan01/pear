@@ -1,4 +1,5 @@
 import json
+import logging
 import types
 import uuid
 from pathlib import Path
@@ -11,7 +12,10 @@ from omegaconf import OmegaConf
 
 from pear.eval import embodied
 from pear.eval.embodied import EmbodiedEvaluation, EmbodiedEvaluationTrainer
+from pear.monitor.progress_tracker import ProgressTracker
 from pear.trainer.replay_buffer import PearReplayBuffer
+from repository import REPO
+from verl.trainer.ppo.v1 import trainer_base
 from verl.utils.tensordict_utils import list_of_dict_to_tensordict
 
 STEP = 242
@@ -161,10 +165,13 @@ class QueueEvaluation(SpellingTrainer):
 
     def __init__(self, output_dir: Path, episode_n: int, replay_buffer: PearReplayBuffer) -> None:
         super().__init__()
-        self.config = OmegaConf.create({"trainer": {"validation_data_dir": str(output_dir)}})
+        self.config = OmegaConf.create(
+            {"run_dir": str(output_dir), "trainer": {"validation_data_dir": str(output_dir)}}
+        )
         self.train_dataset = range(episode_n)
         self.train_dataloader = []
         self.replay_buffer = replay_buffer
+        self.progress_tracker = ProgressTracker.claim(str(output_dir), 1)  # as the evaluation's runner claims it
 
 
 @pytest.mark.parametrize("response_lengths", [[3, 5], [4, 4]])
@@ -209,8 +216,19 @@ def test_the_evaluation_launches_verl_with_its_own_runner(monkeypatch):
     monkeypatch.setattr(
         embodied, "run_ppo", lambda config, task_runner_class: launches.append((config, task_runner_class))
     )
-    # what the entry point reads of a composed config before the launch
-    config = OmegaConf.create({"run_sizes": {"sessions_per_replica": None}, "ray_kwargs": {}})
+    # what the entry point reads of a composed config before the launch: the episodes and the tool that plays them too
+    libero_configs = REPO / "pear" / "envs" / "libero" / "configs"
+    episodes = [str(libero_configs / "libero_goal_val.json")]
+    config = OmegaConf.create(
+        {
+            "run_sizes": {"sessions_per_replica": None},
+            "ray_kwargs": {},
+            "data": {"train_files": episodes, "val_files": episodes},
+            "actor_rollout_ref": {
+                "rollout": {"multi_turn": {"tool_config_path": str(libero_configs / "tool_config.yaml")}}
+            },
+        }
+    )
 
     EmbodiedEvaluation(config).run()
 
@@ -290,15 +308,26 @@ def test_the_records_hold_each_episode_and_the_summary_their_scores_by_data_sour
     assert EmbodiedEvaluationTrainer.to_json(np.array([1, 2])) == [1, 2]
 
 
-def test_an_episode_s_record_is_in_the_file_as_soon_as_it_is_sampled(tq_init, tmp_path):
+def test_an_episode_s_record_is_in_the_file_as_soon_as_it_is_sampled(tq_init, tmp_path, caplog):
     # where an earlier evaluation left its two files
     (tmp_path / f"eval_{STEP}.jsonl").write_text("an earlier evaluation's record\n")
     (tmp_path / f"eval_{STEP}_summary.json").write_text("{}")
     episodes = EndedEpisodes(3)
     replay_buffer = WatchedReplayBuffer(tmp_path)
 
-    QueueEvaluation(tmp_path, episode_n=3, replay_buffer=replay_buffer).fit(agent_loop_manager=None)
+    evaluation = QueueEvaluation(tmp_path, episode_n=3, replay_buffer=replay_buffer)
+    with caplog.at_level(logging.INFO, logger=trainer_base.logger.name):
+        evaluation.fit(agent_loop_manager=None)
 
+    # one step, eval_step, by the step's phase line, as the driver log tells a training's steps (the progress panel
+    # counts them)
+    assert [record.getMessage() for record in caplog.records if record.getMessage().startswith("phase ")] == [
+        "phase step"
+    ]
+
+    # its progress tracker, its own launch's: of its run directory, begun at its step
+    assert ProgressTracker.lookup(str(tmp_path)) is not None
+    assert ProgressTracker.call(evaluation.progress_tracker, "stats")["step"] == STEP
     # at the first sample the earlier files are gone; then a record more at each sample, and no summary before the end
     assert replay_buffer.file_states == [(0, False), (1, False), (2, False)]
     records = [json.loads(line) for line in (tmp_path / f"eval_{STEP}.jsonl").read_text().splitlines()]

@@ -11,13 +11,15 @@ import torch
 import transfer_queue as tq
 from omegaconf import DictConfig
 
+from pear.monitor.driver_log import STEP_PHASE
+from pear.monitor.progress_tracker import ProgressTracker
 from pear.trainer.config import RunConfig
 from pear.trainer.runner import PearTaskRunner
 from pear.trainer.trainer import SessionCapMixin
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.trainer.main_ppo import run_ppo
 from verl.trainer.ppo.v1 import AgentLoopManagerTQ
-from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+from verl.trainer.ppo.v1.trainer_base import PPOTrainer, marked_timer
 from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, LLMServerManager
 
 
@@ -46,34 +48,42 @@ class EmbodiedEvaluationTrainer(SessionCapMixin, PPOTrainer):
         return self.server_manager.get_client(client_cls=FullyAsyncLLMServerClient)
 
     def fit(self, agent_loop_manager: AgentLoopManagerTQ) -> None:
-        self.agent_loop_manager = agent_loop_manager
-        self.train_dataloader_it = iter(self.train_dataloader)
-        self.next_episode = None  # the episode the refill submits next, held while its tool has no room
+        # on the evaluation's own progress tracker, which its runner claimed (progress_tracker): its episodes, which no
+        # training's tracker counts, in the window of its one step, which the progress panel shows
+        ProgressTracker.begin_launch(self.progress_tracker, self.global_steps)
+        # an evaluation is one step, eval_step, which its driver log tells as a training tells its steps: by the
+        # step's phase line, which the progress panel counts
+        with marked_timer(STEP_PHASE, {}):
+            self.agent_loop_manager = agent_loop_manager
+            self.train_dataloader_it = iter(self.train_dataloader)
+            self.next_episode = None  # the episode the refill submits next, held while its tool has no room
 
-        output_dir = self.config.trainer.validation_data_dir
-        records_path = os.path.join(output_dir, f"eval_{self.global_steps}.jsonl")
-        summary_path = os.path.join(output_dir, f"eval_{self.global_steps}_summary.json")
-        os.makedirs(output_dir, exist_ok=True)
-        # the summary stands for an evaluation that recorded every episode: an earlier evaluation's is removed first
-        if os.path.exists(summary_path):
-            os.remove(summary_path)
+            output_dir = self.config.trainer.validation_data_dir
+            records_path = os.path.join(output_dir, f"eval_{self.global_steps}.jsonl")
+            summary_path = os.path.join(output_dir, f"eval_{self.global_steps}_summary.json")
+            os.makedirs(output_dir, exist_ok=True)
+            # the summary stands for an evaluation that recorded every episode: an earlier evaluation's is removed first
+            if os.path.exists(summary_path):
+                os.remove(summary_path)
 
-        records = []
-        with open(records_path, "w") as records_file:
-            # a group at a time, while the cap keeps the replicas refilled: its records are in the file as soon as the
-            # replay buffer hands it over, so an evaluation that is ended early keeps the episodes it finished
-            for _ in range(len(self.train_dataset)):
-                batch = self.replay_buffer.sample(global_steps=self.global_steps, partition_id="train", batch_size=1)[0]
-                group_records = self._records(batch)
-                records_file.writelines(json.dumps(record, default=self.to_json) + "\n" for record in group_records)
-                records_file.flush()
-                records.extend(group_records)
-                tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+            records = []
+            with open(records_path, "w") as records_file:
+                # a group at a time, while the cap keeps the replicas refilled: its records are in the file as soon as
+                # the replay buffer hands it over, so an evaluation that is ended early keeps the episodes it finished
+                for _ in range(len(self.train_dataset)):
+                    batch = self.replay_buffer.sample(
+                        global_steps=self.global_steps, partition_id="train", batch_size=1
+                    )[0]
+                    group_records = self._records(batch)
+                    records_file.writelines(json.dumps(record, default=self.to_json) + "\n" for record in group_records)
+                    records_file.flush()
+                    records.extend(group_records)
+                    tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
 
-        summary = self.summarize(self.global_steps, records)
-        with open(summary_path, "w") as summary_file:
-            json.dump(summary, summary_file, indent=1)
-        print(json.dumps(summary))
+            summary = self.summarize(self.global_steps, records)
+            with open(summary_path, "w") as summary_file:
+                json.dump(summary, summary_file, indent=1)
+            print(json.dumps(summary))
 
     def on_step_end(self) -> None:
         return

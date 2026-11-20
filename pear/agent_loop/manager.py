@@ -26,6 +26,10 @@ class PearAgentLoopManager(AgentLoopManagerTQ):
         self._next_worker = 0  # round-robin cursor across dispatches (generate_sequences)
 
     def generate_sequences(self, prompts: TensorDict) -> None:
+        # the agent loops tell a validation's trajectories by "validation": verl's workers take its own "validate" for
+        # the sampling parameters alone, as False when a batch has none (a training batch)
+        tu.assign_non_tensor_data(prompts, "validation", bool(prompts["validate"]) if "validate" in prompts else False)
+
         # Round-robin across dispatches, not per batch: DAPO refills arrive as batches of one or two prompts, which
         # prompts.chunk(num_workers) would always hand to the first workers. Row i goes to worker (first_worker + i) %
         # worker_n; index_select_tensor_dict because a batch read back from TransferQueue holds nested tensors.

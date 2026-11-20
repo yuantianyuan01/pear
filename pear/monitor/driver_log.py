@@ -5,15 +5,23 @@ import json
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar
+
+# the trainer's phases (trainer_base.marked_timer): ``step`` begins a step, ``gen`` = it waits for its batch (the
+# separate trainer also waits in ``step``), ``testing`` = it validates (after a step, and before the first)
+WAIT_PHASES = ("gen", "step")
+STEP_PHASE = "step"
+VALIDATION_PHASE = "testing"
 
 
 @dataclass
 class DriverLog:
-    """What the driver log says: the sampler's last poll (prompt groups the next batch can draw on, groups in
-    flight) and the trainer's phase (trainer_base.marked_timer; ``gen`` = it waits for its batch) with its start;
-    while it trains, since when and how long the last finished step trained (the run's metrics files)."""
+    """What a launch's driver log says: the sampler's last poll (prompt groups the next batch can draw on, groups in
+    flight), the trainer's phase with its start and, while it trains, since when and how long the last finished step
+    trained (the run's metrics files); and the steps the trainer began with the phases, ``(name, start)``, of the one
+    under way (``current``, since its ``step`` line; before the first, the launch's own, such as the validation before
+    it) and of the one before (``previous``)."""
 
     available_group_n: int | None = None
     inflight_group_n: int | None = None
@@ -21,16 +29,37 @@ class DriverLog:
     phase_start: float | None = None
     training_start: float | None = None  # the first phase after the last gen: the trainer took its batch
     expected_training_s: float | None = None
+    step_n: int = 0  # the steps the trainer began in the launch
+    current: list[tuple[str, float]] = field(default_factory=list)
+    previous: list[tuple[str, float]] = field(default_factory=list)
+
+    @property
+    def is_training(self) -> bool:
+        """Whether the trainer trains on the batch it took: its phase is past the wait for it and is no validation."""
+        return self.phase not in (None, *WAIT_PHASES, VALIDATION_PHASE)
+
+    @property
+    def is_testing(self) -> bool:
+        """Whether the trainer validates: after a step or before the first."""
+        return self.phase == VALIDATION_PHASE
+
+
+class DriverLogReader:
+    """A launch's driver log read as it grows: each read parses only the bytes appended since the one before, from the
+    launch's first line on (the lines stamped before the launch began are an earlier launch's); a log written anew
+    (another file at the path, a shorter one, or the same file with other first bytes: truncated and written again) or
+    another launch is read again from its first line."""
 
     POLL_PATTERN: ClassVar[re.Pattern] = re.compile(r"pending: (\d+), running: (\d+), finished: (\d+)")
     PHASE_PATTERN: ClassVar[re.Pattern] = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+:phase ([a-z_]+)")
-    # the driver's lines
-    STAMP_PATTERN: ClassVar[re.Pattern] = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+:")
+    # the driver's lines, by their stamp
+    STAMP_PATTERN: ClassVar[re.Pattern] = re.compile(rb"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+:")
     STAMP_FORMAT: ClassVar[str] = "%Y-%m-%d %H:%M:%S"  # their local time: as text, it sorts as time does
-    WAIT_PHASES: ClassVar[tuple[str, ...]] = ("gen", "step")  # the trainer waits for its batch
-    # bytes read back from a log's end: the metrics' last record; the driver log's first window, doubled until it holds
-    # the step's start
-    TAIL_BYTES: ClassVar[int] = 400_000
+    # the log's end read back for the launch's first line, doubled until it holds a line of an earlier launch
+    SEARCH_BYTES: ClassVar[int] = 400_000
+    # the log's first bytes, read at every read: a log the driver appends to keeps them, one written again shows others
+    HEAD_BYTES: ClassVar[int] = 4096
+    TAIL_BYTES: ClassVar[int] = 400_000  # read back from a metrics file's end: its last record
     TRAINING_TIMERS: ClassVar[tuple[str, ...]] = (
         "old_log_prob",
         "adv",
@@ -39,64 +68,128 @@ class DriverLog:
         "save_checkpoint",
     )
 
-    @classmethod
-    def read(cls, path: str, batch_groups: int, launch_time: float) -> DriverLog:
-        """What the driver log at ``path`` says of the launch started at ``launch_time``; nothing while it does not
-        exist yet."""
+    def __init__(self, path: str, batch_groups: int) -> None:
+        self.path = path
+        self.batch_groups = batch_groups
+        self.launch_time: float | None = None
+        self._restart()
+
+    def read(self, launch_time: float) -> DriverLog:
+        """What the log says of the launch begun at ``launch_time``, its new bytes parsed; nothing while there is no
+        log (a panel starts with the launch, before the driver writes it)."""
+        if launch_time != self.launch_time:  # another launch's: from its first line
+            self.launch_time = launch_time
+            self._restart()
         try:
-            text = cls._launch_tail(path, launch_time)
-        except OSError:  # the panel starts with the run, before the driver writes its log
-            return cls()
+            status = os.stat(self.path)
+        except FileNotFoundError:
+            self._restart()
+            return DriverLog()
 
-        state = cls()
-        phases = list(cls.PHASE_PATTERN.finditer(text))
-        stamps = [(time.mktime(time.strptime(match.group(1), cls.STAMP_FORMAT)), match.group(2)) for match in phases]
-        if stamps:
-            state.phase_start, state.phase = stamps[-1]
-            waits = [i for i, (_, name) in enumerate(stamps) if name in cls.WAIT_PHASES]
-            if state.is_training:
-                state.training_start = stamps[waits[-1] + 1][0] if waits else stamps[0][0]
-                state.expected_training_s = cls._expected_training_s(os.path.dirname(path))
-
-        polls = list(cls.POLL_PATTERN.finditer(text))
-        if polls:
-            # the sampler polls once a minute while the trainer waits, after its evictions: `finished` is what the
-            # next batch can draw on (groups carried over from earlier steps included); a later phase other than
-            # gen/step means the trainer has since taken its batch from them
-            pending_n, running_n, finished_n = (int(g) for g in polls[-1].groups())
-            is_batch_taken = any(
-                match.group(2) not in cls.WAIT_PHASES for match in phases if match.start() > polls[-1].end()
+        with open(self.path, "rb") as log:
+            head = log.read(self.HEAD_BYTES)
+            written_anew = (
+                (status.st_dev, status.st_ino) != self.identity
+                or status.st_size < self.offset
+                or not head.startswith(self.head)
             )
-            state.available_group_n = max(finished_n - batch_groups, 0) if is_batch_taken else finished_n
+            if written_anew:
+                self._restart()
+                self.identity = (status.st_dev, status.st_ino)
+                self.offset = self._launch_offset(status.st_size)
+            self.head = head  # up to HEAD_BYTES as the log grows
+            log.seek(self.offset)
+            data = log.read()
+        self.offset += len(data)
+
+        # whole lines only: the last one may still be written
+        lines = (self.partial + data).split(b"\n")
+        self.partial = lines.pop()
+        for line in lines:
+            self._parse(line)
+
+        return self._state()
+
+    def _restart(self) -> None:
+        """Forgets what it read: the next read starts at the launch's first line."""
+        self.identity: tuple[int, int] | None = None  # the log's file, by device and inode
+        self.head = b""  # its first bytes as the last read found them
+        self.offset = 0  # where the next read begins
+        self.partial = b""  # the bytes of a line not ended yet
+        self.phase: str | None = None
+        self.phase_start: float | None = None
+        self.after_wait_start: float | None = None  # the start of the first phase after the last wait
+        self.poll: tuple[int, int, int] | None = None  # the last poll's pending, running and finished groups
+        self.batch_taken = False  # whether the trainer took its batch since the last poll
+        self.step_n = 0
+        self.current: list[tuple[str, float]] = []
+        self.previous: list[tuple[str, float]] = []
+
+    def _launch_offset(self, size: int) -> int:
+        """Where the launch's first line begins: after the last line stamped before the launch, back from the end."""
+        launch_stamp = time.strftime(self.STAMP_FORMAT, time.localtime(self.launch_time)).encode()
+        window = self.SEARCH_BYTES
+
+        with open(self.path, "rb") as log:
+            while True:
+                start = max(size - window, 0)
+                log.seek(start)
+                data = log.read(size - start)
+                earlier = [match for match in self.STAMP_PATTERN.finditer(data) if match.group(1) < launch_stamp]
+                if earlier:
+                    end = data.find(b"\n", earlier[-1].end())
+                    return start + end + 1 if end >= 0 else size
+                if start == 0:
+                    return 0
+                window *= 2
+
+    def _parse(self, line_bytes: bytes) -> None:
+        line = line_bytes.decode("utf-8", errors="replace")
+        phase = self.PHASE_PATTERN.search(line)
+        if phase is not None:
+            self._phase(phase.group(2), time.mktime(time.strptime(phase.group(1), self.STAMP_FORMAT)))
+            return
+
+        poll = self.POLL_PATTERN.search(line)
+        # the sampler's polls while the trainer validates count the validation's groups, not the training's
+        if poll is not None and self.phase != VALIDATION_PHASE:
+            self.poll = tuple(int(group) for group in poll.groups())
+            self.batch_taken = False
+
+    def _phase(self, name: str, start: float) -> None:
+        if name == STEP_PHASE:  # a step begins: the one before is the previous
+            self.previous, self.current = self.current, []
+            self.step_n += 1
+        self.current.append((name, start))
+        self.phase, self.phase_start = name, start
+
+        if name in WAIT_PHASES:
+            self.after_wait_start = None
+        else:
+            if self.after_wait_start is None:
+                self.after_wait_start = start
+            # a later phase other than gen/step: the trainer has taken its batch from the groups the poll counted
+            self.batch_taken = True
+
+    def _state(self) -> DriverLog:
+        state = DriverLog(
+            phase=self.phase,
+            phase_start=self.phase_start,
+            step_n=self.step_n,
+            current=list(self.current),
+            previous=list(self.previous),
+        )
+        if state.is_training:
+            state.training_start = self.after_wait_start
+            state.expected_training_s = self._expected_training_s(os.path.dirname(self.path))
+        if self.poll is not None:
+            # the sampler polls once a minute while the trainer waits, after its evictions: `finished` is what the
+            # next batch can draw on (groups carried over from earlier steps included)
+            pending_n, running_n, finished_n = self.poll
+            state.available_group_n = max(finished_n - self.batch_groups, 0) if self.batch_taken else finished_n
             state.inflight_group_n = pending_n + running_n
 
         return state
-
-    @property
-    def is_training(self) -> bool:
-        """Whether the trainer has taken its batch: its phase is past the wait for it."""
-        return self.phase not in (None, *self.WAIT_PHASES)
-
-    @classmethod
-    def _launch_tail(cls, path: str, launch_time: float) -> str:
-        """The log's end back to the start of the trainer's current step (its gen/step phase line), cut after the last
-        line stamped before ``launch_time`` (an earlier launch's)."""
-        launch_stamp = time.strftime(cls.STAMP_FORMAT, time.localtime(launch_time))
-        size, window = os.path.getsize(path), cls.TAIL_BYTES
-
-        with open(path, "rb") as f:
-            while True:
-                f.seek(max(size - window, 0))
-                text = f.read().decode("utf-8", errors="replace")
-                earlier_stamps = [match for match in cls.STAMP_PATTERN.finditer(text) if match.group(1) < launch_stamp]
-                if earlier_stamps:
-                    end = text.find("\n", earlier_stamps[-1].end())
-                    return text[end + 1 :] if end >= 0 else ""
-                if window >= size or any(
-                    match.group(2) in cls.WAIT_PHASES for match in cls.PHASE_PATTERN.finditer(text)
-                ):
-                    return text
-                window *= 2
 
     @classmethod
     def _expected_training_s(cls, run_dir: str) -> float | None:

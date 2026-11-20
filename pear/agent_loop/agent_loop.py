@@ -44,6 +44,9 @@ class PearAgentLoop(ToolAgentLoop):
         self.tool = self.tools[kwargs["extra_info"]["tool_selection"][0]]
         # a family may stop its episodes before the run's response length (its tool config's response_budget)
         self.response_budget = int(self.tool.config.get("response_budget") or self.response_length)
+        # a trajectory of verl's validation (PearAgentLoopManager marks every dispatch): no part of the training's
+        # progress
+        validation = bool(kwargs["validation"])
 
         # each run of the trajectory is an episode of its own, from the row's env args (EpisodeDataset), which the
         # tool closes however the run ends; a run whose episode was lost (a stateful one) cannot go on: the
@@ -90,9 +93,11 @@ class PearAgentLoop(ToolAgentLoop):
             "executed_steps": len(self.episode.actions),
             "uid": kwargs["uid"],
             "step": int(kwargs["global_steps"]),
+            "validation": validation,
         }
         logger.warning("EPISODE_END %s", record)
-        ProgressTracker.report_trajectory(record)
+        if not validation:  # to the tracker of the launch, which runs in the run's directory
+            ProgressTracker.report_trajectory(self.config.run_dir, record)
 
         return output
 

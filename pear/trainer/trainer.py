@@ -1,17 +1,22 @@
+import json
 import pkgutil
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
+import ray
 import transfer_queue as tq
 from omegaconf import DictConfig
 from tensordict import TensorDict
+from transfer_queue import KVBatchMeta
 
+from pear.agent_loop.episode import EndReason
 from pear.envs.tool import EnvironmentTool
+from pear.monitor.progress_tracker import ProgressTracker
 from pear.trainer.replay_buffer import PearReplayBuffer
 from pear.utils.logging_utils import get_logger
-from verl.trainer.ppo.v1 import PPOTrainer, get_trainer_cls
+from verl.trainer.ppo.v1 import AgentLoopManagerTQ, PPOTrainer, get_trainer_cls
 from verl.trainer.ppo.v1.trainer_base import marked_timer
 from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
 from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
@@ -138,6 +143,14 @@ class PearTrainerMixin(SessionCapMixin):
         super().__init__(config)
         # restored in-flight prompt groups the refill sends first, under the session cap
         self._reissue_queue: list[RestoredGroup] = []
+        # the launch's progress tracker, which the runner claimed as the launch began (PearTaskRunner.run)
+        self.progress_tracker: ray.actor.ActorHandle | None = None
+
+    def fit(self, agent_loop_manager: AgentLoopManagerTQ) -> None:
+        # on the launch's tracker, which its runner claimed (progress_tracker): the launch's episodes end from here on
+        # (its restored groups', its warmup's, its steps'), the first in the window of its first step
+        ProgressTracker.begin_launch(self.progress_tracker, self.global_steps + 1)
+        super().fit(agent_loop_manager)
 
     def _reissue_prompt_groups(self, inflight_uids: list[str], items: dict[str, dict], partition_id: str) -> int:
         """Run the sessions that checkpointed in-flight prompt groups had not stored, under the session cap when one is
@@ -198,6 +211,20 @@ class PearTrainerMixin(SessionCapMixin):
                 for uid in complete_uids
             ]
             tq.kv_batch_put(keys=complete_uids, partition_id=partition_id, tags=tags)
+
+        # the success of each session a restored group stored (its reward_extra_info, which the reward the replay
+        # buffer judges the group by equals): the progress tracker judges the group from all of its sessions where its
+        # last one ends, in this launch; the line is a backfill's window_stats(prior_outcomes)
+        saved_keys = [
+            key for group in restored_groups if group.uid not in stale_uids for key in stored_keys_by_uid[group.uid]
+        ]
+        restored_outcomes = defaultdict(list)
+        if saved_keys:
+            data = tq.kv_batch_get(keys=saved_keys, partition_id=partition_id, select_fields=["extra_fields"])
+            for key, fields in zip(saved_keys, data.pop("extra_fields").tolist(), strict=True):
+                restored_outcomes[key.split("_", 1)[0]].append(bool(fields["reward_extra_info"]["success"]))
+        logger.info("RESTORED_OUTCOMES %s", json.dumps(restored_outcomes))
+        ProgressTracker.restore_groups(self.progress_tracker, dict(restored_outcomes))
 
         if self.replay_buffer.max_inflight_sessions is None:
             self._reissue_groups(restored_groups, partition_id)
@@ -278,6 +305,35 @@ class PearTrainerMixin(SessionCapMixin):
             return len(reissue_groups)
 
         return len(reissue_groups) + self._submit_batch_to_rollout(self._stamped_batch(rows))
+
+    def _compute_metrics(
+        self, batch: KVBatchMeta, metrics: dict, timing_raw: dict, global_steps: int, epoch: int
+    ) -> None:
+        """verl's metrics of the step with PEAR's: the rollout of the episodes that ended since the previous step was
+        logged, as the progress panel counts them (rollout/*, pear.monitor.rollout_window.window_stats), and the run's
+        nodes (training/nnodes)."""
+        super()._compute_metrics(batch, metrics, timing_raw, global_steps, epoch)
+
+        # the step's window ends here: an episode that ends from now on is the next step's
+        stats = ProgressTracker.close_step(self.progress_tracker, global_steps)
+        metrics.update(
+            {
+                "rollout/episodes_done": stats["finished"],
+                "rollout/success": stats["success"],
+                "rollout/judged_groups": stats["judged"],
+                "rollout/kept_groups": stats["accept_groups"],
+                "rollout/all_fail_groups": stats["zero"],
+                "rollout/all_pass_groups": stats["one"],
+            }
+        )
+        if stats["finished"]:
+            metrics["rollout/success_rate"] = stats["success"] / stats["finished"]
+        # every reason an episode ends by, at 0 when none of the step's episodes ended by it
+        for reason, count in {**{reason.value: 0 for reason in EndReason}, **stats["end_reason"]}.items():
+            metrics[f"rollout/end_reason/{reason}"] = count
+
+        # a series of runs resumed on another number of nodes shows where it changed
+        metrics["training/nnodes"] = self.config.trainer.nnodes
 
     def _reissue_groups(self, restored_groups: list[RestoredGroup], partition_id: str = "train") -> None:
         """Dispatch the sessions restored prompt groups have yet to run, one batch per dispatch step."""

@@ -11,13 +11,13 @@ import signal
 import sys
 import time
 from collections.abc import Iterator
-from dataclasses import asdict
-from typing import Any
+from dataclasses import asdict, dataclass
+from typing import Any, ClassVar
 
 import ray
 from ray import cloudpickle
 
-from pear.monitor.driver_log import DriverLog
+from pear.monitor.driver_log import DriverLog, DriverLogReader
 from pear.monitor.metrics import ReplicaMetrics, ReplicaSnapshot
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.utils.file_utils import write_text_atomically
@@ -26,6 +26,53 @@ from pear.utils.file_utils import write_text_atomically
 # The live panel, on the run's Ray head, for example:
 #   RAY_ADDRESS=<head ip>:6379 PYTHONPATH=<repo> python -m pear.monitor.progress_panel \
 #     --target 128 --group 8 --run <run>
+#
+# With --json each refresh rewrites RUN/progress.json, which a tool on another machine reads instead of the live
+# train.log (times are seconds since the epoch):
+#   t                 the refresh's time
+#   target, group     the trajectories a step trains on (--target) and of a group (--group, rollout.n)
+#   tracker           the launch's progress tracker as this refresh found it: {"state": "running" (its stats are this
+#                     refresh's) | "absent" (none: the trainer has not begun its launch, or has ended it) |
+#                     "unreachable" (it did not answer), "since": the state's start, "error": the unreachable one's
+#                     error, else null}
+#   stats             null unless the tracker is running; else ProgressTracker.stats, the window of the step under way
+#                     (started, first_step, step, turns, finished, success, accept, judged, accept_groups, zero, one,
+#                     avg_at_n, end_reason, tasks), with the driver log's available_groups and inflight_groups
+#   engines           the replicas' line; engine_metrics: their numbers (ReplicaSnapshot)
+#   trainer           the driver log's: {"phase": the trainer's phase, "since": its start, "step": the step whose
+#                     phases timeline.current holds (the launch's first step + the steps begun - 1, each begun by its
+#                     "phase step" line: an evaluation's one step is its eval_step; before a training's first step,
+#                     the checkpoint's step, whose validation runs then; null while the tracker never told the first
+#                     step), "timeline": {"current": {"step", "phases"}, "previous": {"step", "phases"}}}, each phase
+#                     {"name", "start", "end" (the next phase's start; null for the one under way), "elapsed_s"}
+@dataclass(frozen=True)
+class TrackerState:
+    """How a refresh found the launch's progress tracker, since when: running (it answered, its stats are the
+    refresh's), absent (no tracker under the run's name: the trainer has not begun its launch, or has ended it) or
+    unreachable (it did not answer: the error)."""
+
+    RUNNING: ClassVar[str] = "running"
+    ABSENT: ClassVar[str] = "absent"
+    UNREACHABLE: ClassVar[str] = "unreachable"
+
+    state: str
+    since: float
+    error: str | None = None
+
+    def then(self, state: str, now: float, error: str | None = None) -> TrackerState:
+        """The next refresh's: since this one's start while the state stays."""
+        return TrackerState(state, self.since if state == self.state else now, error)
+
+    def words(self) -> str:
+        """What the panel shows in the tracker's numbers' place."""
+        if self.state == self.ABSENT:
+            return "no tracker: the trainer has not begun its launch, or has ended it"
+        if self.state == self.UNREACHABLE:
+            since = time.strftime(PanelView.CLOCK_FORMAT, time.localtime(self.since))
+            return f"tracker unreachable since {since}: {self.error}"
+        raise ValueError(f"a {self.state} tracker shows its numbers")
+
+
 class ProgressPanel:
     """The progress panel: the tracker's stats, the driver log and the replicas' metrics, every INTERVAL_S."""
 
@@ -40,6 +87,14 @@ class ProgressPanel:
         self.run_dir = os.path.abspath(run_dir)
         self.driver_log_path = os.path.join(self.run_dir, self.DRIVER_LOG_NAME)
         self.numbers_path = os.path.join(self.run_dir, self.NUMBERS_NAME) if writes_numbers else None
+        self.view = PanelView(target_trajectory_n, rollout_n, os.path.basename(self.run_dir), sys.stdout.isatty())
+        self.driver_log = DriverLogReader(self.driver_log_path, self.view.batch_groups)
+        self.replica_metrics = ReplicaMetrics()
+        self.tracker_state = TrackerState(TrackerState.ABSENT, time.time())
+        # the launch's start, the driver log's first line: the tracker's, or this panel's (it starts with the launch)
+        # before it found one
+        self.launch_time = time.time()
+        self.first_step: int | None = None  # the launch's, which its tracker tells once the trainer began it
 
     @classmethod
     def from_command_line(cls) -> ProgressPanel:
@@ -62,55 +117,103 @@ class ProgressPanel:
         # a run script ends the panel with SIGTERM: it leaves as on Ctrl-C, not through the handler Ray installed, which
         # writes the signal's stack into the panel's log
         signal.signal(signal.SIGTERM, signal.default_int_handler)
-        # what the panel sends to the cluster's workers, the tracker's actor class and the replicas' discovery task,
-        # goes by value: a worker of the panel's job need not find pear on its path, so the panel starts in any
-        # directory
-        for shipped_class in (ProgressTracker, ReplicaMetrics):
-            cloudpickle.register_pickle_by_value(sys.modules[shipped_class.__module__])
-        tracker = ProgressTracker.handle()
-        replica_metrics = ReplicaMetrics()
-        view = PanelView(
-            self.target_trajectory_n,
-            self.rollout_n,
-            os.path.basename(self.run_dir),
-            is_tty=sys.stdout.isatty(),
-        )
+        # what the panel sends to the cluster's workers, the replicas' discovery task, goes by value: a worker of the
+        # panel's job need not find pear on its path, so the panel starts in any directory
+        cloudpickle.register_pickle_by_value(sys.modules[ReplicaMetrics.__module__])
 
         try:
             for refresh in itertools.count():
                 if (
                     refresh % self.REDISCOVER_EVERY == 0
-                    and (added_addresses := replica_metrics.discover())
-                    and not view.is_tty
+                    and (added_addresses := self.replica_metrics.discover())
+                    and not self.view.is_tty
                 ):
                     print(
                         f"{time.strftime(PanelView.CLOCK_FORMAT)} engines added: {', '.join(added_addresses)}",
                         flush=True,
                     )
-                stats = ray.get(tracker.stats.remote(self.rollout_n))
-                # the tracker starts with the launch (this panel or its first trajectory); older lines: earlier launches
-                driver = DriverLog.read(self.driver_log_path, view.batch_groups, stats["started"])
-                snapshot = replica_metrics.snapshot()
-                view.draw(stats, driver, snapshot)
-
-                if self.numbers_path:  # replaced atomically: a reader may open it at any time
-                    stats.update(available_groups=driver.available_group_n, inflight_groups=driver.inflight_group_n)
-                    numbers = {
-                        "t": time.time(),
-                        "target": self.target_trajectory_n,
-                        "group": self.rollout_n,
-                        "stats": stats,
-                        "engines": snapshot.line(),
-                        "engine_metrics": asdict(snapshot),
-                        "trainer": {"phase": driver.phase, "since": driver.phase_start},
-                    }
-                    write_text_atomically(self.numbers_path, json.dumps(numbers))
-
+                self.refresh()
                 time.sleep(self.INTERVAL_S)
         except KeyboardInterrupt:  # Ctrl-C or SIGTERM ends the panel
             pass
         finally:
-            view.close()
+            self.view.close()
+
+    def refresh(self) -> None:
+        """One refresh: the tracker's stats, what the driver log gained and the replicas' metrics, shown and, with
+        --json, written."""
+        now = time.time()
+        stats = self._stats(now)
+        if stats is not None:  # the launch's: a new tracker is a new launch, whose driver log is read from its start
+            self.launch_time, self.first_step = stats["started"], stats["first_step"]
+        driver = self.driver_log.read(self.launch_time)
+        snapshot = self.replica_metrics.snapshot()
+        self.view.draw(stats, self.tracker_state, driver, snapshot)
+
+        if self.numbers_path:  # replaced atomically: a reader may open it at any time
+            if stats is not None:
+                stats.update(available_groups=driver.available_group_n, inflight_groups=driver.inflight_group_n)
+            numbers = {
+                "t": now,
+                "target": self.target_trajectory_n,
+                "group": self.rollout_n,
+                "tracker": asdict(self.tracker_state),
+                "stats": stats,
+                "engines": snapshot.line(),
+                "engine_metrics": asdict(snapshot),
+                "trainer": self._trainer(driver, now),
+            }
+            write_text_atomically(self.numbers_path, json.dumps(numbers))
+
+    def _stats(self, now: float) -> dict[str, Any] | None:
+        """The tracker's stats, found by the run's name at every refresh (a launch's tracker ends with it): None, the
+        tracker's state saying why, when there is none or it does not answer."""
+        tracker = ProgressTracker.lookup(self.run_dir)
+        if tracker is None:
+            self.tracker_state = self.tracker_state.then(TrackerState.ABSENT, now)
+            return None
+        try:
+            stats = ProgressTracker.call(tracker, "stats")
+        except (ray.exceptions.RayActorError, ray.exceptions.GetTimeoutError) as exc:  # ended, or too slow
+            error = f"{type(exc).__name__}: {str(exc).partition(chr(10))[0]}"  # its first line
+            self.tracker_state = self.tracker_state.then(TrackerState.UNREACHABLE, now, error)
+            return None
+
+        self.tracker_state = self.tracker_state.then(TrackerState.RUNNING, now)
+        return stats
+
+    def _trainer(self, driver: DriverLog, now: float) -> dict[str, Any]:
+        """progress.json's trainer: its phase, its step and the phases of the step under way and of the one before."""
+        step = None if self.first_step is None else self.first_step + driver.step_n - 1
+        previous_step = None if step is None or not driver.previous else step - 1
+        # the previous step ended where the current one began
+        previous_end = driver.current[0][1] if driver.previous else None
+
+        return {
+            "phase": driver.phase,
+            "since": driver.phase_start,
+            "step": step,
+            "timeline": {
+                "current": {"step": step, "phases": self._phases(driver.current, None, now)},
+                "previous": {"step": previous_step, "phases": self._phases(driver.previous, previous_end, now)},
+            },
+        }
+
+    @staticmethod
+    def _phases(phases: list[tuple[str, float]], end: float | None, now: float) -> list[dict[str, Any]]:
+        """Each phase with its end, the next one's start (``end`` for the last, None while it lasts), and its
+        seconds."""
+        ends = [start for _, start in phases[1:]] + [end] if phases else []
+
+        return [
+            {
+                "name": name,
+                "start": start,
+                "end": phase_end,
+                "elapsed_s": (now if phase_end is None else phase_end) - start,
+            }
+            for (name, start), phase_end in zip(phases, ends, strict=True)
+        ]
 
 
 class PanelView:
@@ -140,7 +243,11 @@ class PanelView:
         if is_tty:
             sys.stdout.write(self.HIDE_CURSOR_AND_CLEAR)
 
-    def draw(self, stats: dict[str, Any], driver: DriverLog, snapshot: ReplicaSnapshot) -> None:
+    def draw(
+        self, stats: dict[str, Any] | None, tracker: TrackerState, driver: DriverLog, snapshot: ReplicaSnapshot
+    ) -> None:
+        """One refresh; ``stats`` are the step's under way (ProgressTracker.stats), None when the tracker, as
+        ``tracker`` says, has none to give."""
         now = time.time()
         if snapshot.cache_hit is not None and now - self.trend_at >= self.TREND_EVERY_S:
             self.trend.append(snapshot.cache_hit)
@@ -148,11 +255,11 @@ class PanelView:
 
         if self.is_tty:
             width = shutil.get_terminal_size(self.FALLBACK_SIZE).columns
-            rows = self._rows(stats, driver, snapshot, now, width)
+            rows = self._rows(stats, tracker, driver, snapshot, now, width)
             block = "".join(self._fit(segments, width) + self.ROW_END for segments in rows)
             sys.stdout.write(self.HOME + block + self.CLEAR_BELOW)
         else:
-            sys.stdout.write(self._line(stats, driver, snapshot, now) + "\n")
+            sys.stdout.write(self._line(stats, tracker, driver, snapshot, now) + "\n")
         sys.stdout.flush()
 
     def close(self) -> None:
@@ -161,9 +268,15 @@ class PanelView:
             sys.stdout.flush()
 
     def _rows(
-        self, stats: dict[str, Any], driver: DriverLog, snapshot: ReplicaSnapshot, now: float, width: int
+        self,
+        stats: dict[str, Any] | None,
+        tracker: TrackerState,
+        driver: DriverLog,
+        snapshot: ReplicaSnapshot,
+        now: float,
+        width: int,
     ) -> Iterator[list[tuple[str, str]]]:
-        step = f"step {stats['step']}" if stats["step"] is not None else None  # known once a trajectory of it finished
+        step = None if stats is None or stats["step"] is None else f"step {stats['step']}"
         phase = f"{driver.phase} {self._duration(now - driver.phase_start)}" if driver.phase else "no phase yet"
         head = " · ".join(part for part in ("pear", self.run_name, step, phase) if part)
         clock = time.strftime(self.CLOCK_FORMAT, time.localtime(now))
@@ -178,14 +291,18 @@ class PanelView:
                 *bar,
                 (f"  {driver.phase} · {self._duration(elapsed_s)}{expected_text}", ""),
             ]
+        elif driver.is_testing:  # a phase of its own, which no step's training time includes
+            yield [self._label("testing"), (f"the validation · {self._duration(now - driver.phase_start)}", "")]
         else:
             ready_group_n, words = self._batch(stats, driver)
             yield [self._label("batch"), *self._bar(ready_group_n / self.batch_groups, self.GREEN), (f"  {words}", "")]
 
-        finished_n = stats["finished"]
-        if not finished_n:
+        if stats is None:
+            yield [self._label("episodes"), (tracker.words(), self.DIM)]
+        elif not stats["finished"]:
             yield [self._label("episodes"), ("none finished yet", self.DIM)]
         else:
+            finished_n = stats["finished"]
             rate = stats["turns"] / max(now - stats["started"], 1.0)
             avg = f" · avg@n {stats['avg_at_n']:.3f}" if stats["avg_at_n"] is not None else ""
             yield [
@@ -223,10 +340,17 @@ class PanelView:
         )
         yield [self._label("cache hit"), (snapshot.cache_hit_text, ""), *trend]
 
-    def _line(self, stats: dict[str, Any], driver: DriverLog, snapshot: ReplicaSnapshot, now: float) -> str:
+    def _line(
+        self,
+        stats: dict[str, Any] | None,
+        tracker: TrackerState,
+        driver: DriverLog,
+        snapshot: ReplicaSnapshot,
+        now: float,
+    ) -> str:
         """One refresh as a log line: the same numbers, `` | ``-separated."""
         parts = [time.strftime(self.CLOCK_FORMAT, time.localtime(now))]
-        if stats["step"] is not None:
+        if stats is not None and stats["step"] is not None:
             parts.append(f"step {stats['step']}")
         if driver.phase:
             parts.append(f"{driver.phase} {self._duration(now - driver.phase_start)}")
@@ -234,11 +358,13 @@ class PanelView:
         if driver.is_training:
             expected_text = f" of ~{self._duration(driver.expected_training_s)}" if driver.expected_training_s else ""
             parts.append(f"training {self._duration(now - driver.training_start)}{expected_text}")
-        else:
+        elif not driver.is_testing:  # the phase says the validation's time
             parts.append(self._batch(stats, driver)[1])
 
-        finished_n = stats["finished"]
-        if finished_n:
+        if stats is None:
+            parts.append(tracker.words())
+        elif stats["finished"]:
+            finished_n = stats["finished"]
             avg = f" avg@n {stats['avg_at_n']:.3f}" if stats["avg_at_n"] is not None else ""
             parts.append(
                 f"done {finished_n} succ {stats['success']} ({100 * stats['success'] / finished_n:.1f}%){avg} "
@@ -250,9 +376,11 @@ class PanelView:
 
         return " | ".join(parts)
 
-    def _batch(self, stats: dict[str, Any], driver: DriverLog) -> tuple[int, str]:
+    def _batch(self, stats: dict[str, Any] | None, driver: DriverLog) -> tuple[int, str]:
         """Groups ready for the next batch and the words after the bar."""
         if driver.available_group_n is None:  # no sampler poll in the driver log yet: this step's kept groups
+            if stats is None:  # nor the tracker's
+                return 0, f"0/{self.batch_groups} groups: the sampler has not polled yet"
             return stats["accept_groups"], f"{stats['accept_groups']}/{self.batch_groups} groups kept this step"
 
         inflight_text = f" · {driver.inflight_group_n} in flight" if driver.inflight_group_n else ""

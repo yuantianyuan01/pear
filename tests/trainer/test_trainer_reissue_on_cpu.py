@@ -19,18 +19,30 @@ import logging
 import uuid
 from types import SimpleNamespace
 
+import pytest
 import torch
 import transfer_queue as tq
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
 import pear.trainer.trainer as trainer_module
+from pear.monitor.progress_tracker import ProgressTracker
 from pear.trainer.replay_buffer import PearReplayBuffer
 from pear.trainer.trainer import PearTrainer, RestoredGroup
 from verl.trainer.ppo.v1 import trainer_base
 from verl.utils import tensordict_utils as tu
 
 ROLLOUT_N = 4  # sessions per prompt group
+
+
+@pytest.fixture(autouse=True)
+def told_outcomes(monkeypatch) -> list[dict]:
+    """What a re-issue told the progress tracker (a Ray actor otherwise) of its restored groups' stored sessions."""
+    told = []
+    monkeypatch.setattr(
+        ProgressTracker, "restore_groups", staticmethod(lambda tracker, outcomes: told.append(outcomes))
+    )
+    return told
 
 
 def _uid() -> str:
@@ -68,6 +80,7 @@ def _make_trainer_stub(trainer_mode: str = "separate_async", global_steps: int =
     stub.agent_loop_manager = RecordingAgentLoopManager()
     stub.replay_buffer = ReplayBufferStub()
     stub._reissue_queue = []
+    stub.progress_tracker = "the launch's progress tracker"
     stub.INFLIGHT_PROMPT_STATUSES = PearTrainer.INFLIGHT_PROMPT_STATUSES
     stub._reissue_inflight_prompts = PearTrainer._reissue_inflight_prompts.__get__(stub)
     stub._reissue_prompt_groups = PearTrainer._reissue_prompt_groups.__get__(stub)
@@ -93,13 +106,15 @@ def _submit_prompt(partition_id: str, uid: str, status: str, global_steps: int) 
     tq.kv_batch_put(keys=[uid], partition_id=partition_id, tags=[tag], fields=batch)
 
 
-def _add_trajectory(partition_id: str, uid: str, session_id: int, global_steps: int) -> str:
-    """Attach one finished trajectory to a prompt (composite key), as the rollout would."""
+def _add_trajectory(partition_id: str, uid: str, session_id: int, global_steps: int, success: bool = False) -> str:
+    """Attach one finished trajectory to a prompt (composite key), as the rollout would, with its episode's success
+    (PearAgentLoop.run's reward_extra_info)."""
     key = f"{uid}_{session_id}_0"
+    reward_extra_info = {"success": float(success), "done": 1.0}
     tq.kv_put(
         key=key,
         partition_id=partition_id,
-        fields={"input_ids": torch.tensor([1, 2, 3])},
+        fields={"input_ids": torch.tensor([1, 2, 3]), "extra_fields": {"reward_extra_info": reward_extra_info}},
         tag={"status": "success", "seq_len": 3, "global_steps": global_steps},
     )
     return key
@@ -446,5 +461,31 @@ def test_session_cap_queues_inflight_groups_with_their_prompt_data(tq_init, part
         assert list(batch["raw_prompt"]) == [f"prompt-for-{running}"] and int(batch["global_steps"]) == 7
         assert _dispatched_session_ids_by_group(stub) == {(running, 7): [1, 2, 3]}
         assert _prompt_status(partition_id, running) == "pending"
+    finally:
+        _clear_partition(partition_id)
+
+
+def test_reissue_tells_the_tracker_the_successes_each_restored_group_stored(tq_init, partition_id, told_outcomes):
+    """The progress tracker judges a restored group from every session: those it stored, an earlier launch's, it learns
+    here; a group that starts over or that stored every session has none to tell."""
+    running, stale, complete, pending = _uid(), _uid(), _uid(), _uid()
+    _submit_prompt(partition_id, running, "running", global_steps=6)
+    _submit_prompt(partition_id, stale, "running", global_steps=5)
+    _submit_prompt(partition_id, complete, "running", global_steps=6)
+    _submit_prompt(partition_id, pending, "pending", global_steps=6)
+    for session_id, success in ((0, True), (2, False)):
+        _add_trajectory(partition_id, running, session_id=session_id, global_steps=6, success=success)
+    _add_trajectory(partition_id, stale, session_id=0, global_steps=5, success=True)
+    for session_id in range(ROLLOUT_N):
+        _add_trajectory(partition_id, complete, session_id=session_id, global_steps=6, success=True)
+
+    stub = _make_trainer_stub(global_steps=7)
+    stub.replay_buffer.max_off_policy_threshold = 2  # trained at step 7: dispatched at 6 is fine, at 5 is too old
+    try:
+        assert stub._reissue_inflight_prompts(partition_id) == 3
+
+        [outcomes] = told_outcomes
+        assert list(outcomes) == [running]
+        assert sorted(outcomes[running]) == [False, True]
     finally:
         _clear_partition(partition_id)

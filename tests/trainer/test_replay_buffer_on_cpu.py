@@ -251,6 +251,23 @@ def test_the_pass_rates_are_also_reported_over_each_tool_s_groups(tq_init, parti
         _clear_partition(partition_id)
 
 
+def test_a_sample_reports_the_groups_ready_when_it_took_its_batch(tq_init, partition_id):
+    # three groups with signal and one the filter evicts, for a batch of two: the third waits for the next batch
+    mixed = [PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 1.0]) for _ in range(3)]
+    unsolved = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
+    _produce(partition_id, [*mixed, unsolved]).join_and_check()
+    rb = _replay_buffer(
+        lambda num_prompts: num_prompts, rollout_n=2, trainer_mode="colocate_async", filter_groups_metric="acc"
+    )
+    try:
+        batch, metrics = rb.sample(global_steps=1, partition_id=partition_id, batch_size=2)
+
+        assert len(_uids_of(batch.keys)) == 2
+        assert metrics[f"{rb._metrics_prefix(partition_id)}/ready_groups"] == 3
+    finally:
+        _clear_partition(partition_id)
+
+
 class SimulatedRollout(threading.Thread):
     """A rollout that starts every submitted group, stores one more session of each running group per tick and marks
     a group finished once all its sessions are stored; ``refill`` is the replay buffer's ``refill_fn``."""
@@ -493,3 +510,28 @@ def test_the_validation_partition_is_not_refilled_by_room():
     rb = _tool_capped_rb(refill, {"sim": 8})
 
     assert not rb._refill_free_room("val")
+
+
+def test_validation_groups_never_enter_a_training_batch_or_the_training_s_pass_rates(tq_init, partition_id):
+    # verl's _validate registers its groups (one session each, rollout.val_kwargs.n) under the partition "val", which
+    # the agent loops' outputs of a validation go to; partition_id is the training's here
+    validation = [PromptSpec(uid=_uid(), status="finished", sessions=1, rewards=[reward]) for reward in (1.0, 0.0)]
+    training = [PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 1.0]) for _ in range(2)]
+    _produce("val", validation).join_and_check()
+    _produce(partition_id, training).join_and_check()
+    rb = _replay_buffer(
+        lambda num_prompts: num_prompts, rollout_n=2, trainer_mode="colocate_async", filter_groups_metric="acc"
+    )
+    try:
+        training_batch, training_metrics = rb.sample(global_steps=0, partition_id=partition_id, batch_size=2)
+        # one session each, no reward variance: still every group, none evicted by the group filter
+        validation_batch, validation_metrics = rb.sample(global_steps=0, partition_id="val", batch_size=2)
+
+        assert _uids_of(training_batch.keys) == {spec.uid for spec in training}
+        assert _uids_of(validation_batch.keys) == {spec.uid for spec in validation}
+        # the training's pass rates are of its own groups (0.5 each); a validation reports none to the replay buffer
+        assert training_metrics[f"{rb._metrics_prefix(partition_id)}/filter_groups/avg@n"] == pytest.approx(0.5)
+        assert validation_metrics == {}
+    finally:
+        _clear_partition(partition_id)
+        _clear_partition("val")

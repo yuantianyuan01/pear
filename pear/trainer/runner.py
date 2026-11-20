@@ -7,6 +7,7 @@ import transfer_queue as tq
 from omegaconf import DictConfig, OmegaConf
 
 from pear.agent_loop.manager import PearAgentLoopManager
+from pear.monitor.progress_tracker import ProgressTracker
 from pear.rollout.server import PearVLLMReplica
 from pear.trainer.trainer import PearColocateTrainer, PearTrainer
 from pear.utils.logging_utils import get_logger
@@ -31,12 +32,16 @@ class PearTaskRunner(ABC):
         # this process builds the replicas: with another class registered they would serve without PEAR's server
         PearVLLMReplica.require_registered(config.actor_rollout_ref.rollout.name)
 
+        # the launch's progress tracker first, which lives as long as this process: another launch of the run that still
+        # runs holds the run's, and this one ends here before it loads anything
+        progress_tracker = ProgressTracker.claim(config.run_dir, config.actor_rollout_ref.rollout.n)
         tq.init(config.transfer_queue)
         trainer = None
         agent_loop_manager = None
         fit_succeeded = False
         try:
             trainer = self.build_trainer(config)
+            trainer.progress_tracker = progress_tracker
             trainer.init()
             agent_loop_manager = self.build_agent_loop_manager(config, trainer)
             trainer.fit(agent_loop_manager)

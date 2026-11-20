@@ -8,7 +8,7 @@ from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 
 class PearReplayBuffer(ReplayBufferAsync):
     """verl's asynchronous replay buffer under caps on the sessions in flight, overall and by tool, which also reports
-    the pass rates of the groups it judges."""
+    the pass rates of the groups it judges and the groups ready when it takes a batch."""
 
     # the status of a restored prompt group that waits for room under the session cap, next to verl's own statuses
     QUEUED_STATUS = "queued"
@@ -31,6 +31,7 @@ class PearReplayBuffer(ReplayBufferAsync):
         self.prompt_tool_selections: dict[str, dict[str, list[str] | None]] = defaultdict(dict)
         # pass rates of the groups judged since the last sample(), each with the tools its row selects
         self._group_pass_rates: dict[str, list[tuple[float, list[str] | None]]] = defaultdict(list)
+        self._ready_group_n: int | None = None  # the groups ready when sample() last selected a batch
 
     def _validate_mode_config(self) -> None:
         if self.max_inflight_sessions_by_tool and self.max_inflight_sessions is None:
@@ -39,8 +40,19 @@ class PearReplayBuffer(ReplayBufferAsync):
     def sample(self, global_steps: int, partition_id: str, batch_size: int) -> tuple[KVBatchMeta, dict]:
         batch, metrics = super().sample(global_steps, partition_id, batch_size)
         metrics.update(self._pass_rate_metrics(partition_id))
+        # the training's: a validation takes every group it dispatched at once
+        if partition_id != "val":
+            metrics[f"{self._metrics_prefix(partition_id)}/ready_groups"] = self._ready_group_n
 
         return batch, metrics
+
+    def _select_prompt_uids(
+        self, partition_id: str, sampleable_keys: set[str], batch_size: int
+    ) -> tuple[list[str], dict[str, dict], dict[str, int]]:
+        # the batch's groups and those left over for a later one
+        self._ready_group_n = len(sampleable_keys)
+
+        return super()._select_prompt_uids(partition_id, sampleable_keys, batch_size)
 
     def _sync_metadata_from_transfer_queue(self) -> None:
         self.prompt_tool_selections.clear()

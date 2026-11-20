@@ -9,6 +9,7 @@ from tensordict import NonTensorStack, TensorDict
 from pear.agent_loop import manager as manager_module
 from pear.agent_loop.manager import PearAgentLoopManager
 from pear.sim.server import ServerPool
+from verl.utils import tensordict_utils as tu
 
 SERVER_N = "3"  # the tool config's server count, as its environment variable gives it
 
@@ -76,3 +77,22 @@ def test_generate_sequences_deals_a_nested_batch_round_robin(monkeypatch):
     assert [list(by_worker[w]["uid"]) for w in (0, 1, 2)] == [["u1", "u4"], ["u2"], ["u0", "u3"]]
     assert [by_worker[w]["dummy_tensor"].unbind()[0].item() for w in (0, 1, 2)] == [1.0, 2.0, 0.0]
     assert manager._next_worker == (2 + rows) % 3
+
+
+def test_generate_sequences_marks_each_dispatch_as_a_validation_s_or_the_training_s(monkeypatch):
+    """verl's workers take a validation batch's "validate" for the sampling alone: the agent loops read "validation",
+    which every dispatch carries."""
+    dispatched = []
+    manager = PearAgentLoopManager.__new__(PearAgentLoopManager)
+    manager.agent_loop_workers = [SimpleNamespace(generate_sequences=SimpleNamespace(remote=dispatched.append))]
+    manager._next_worker = 0
+    monkeypatch.setattr(manager_module.ray, "get", lambda refs: refs)
+    validation_batch = TensorDict({"uid": NonTensorStack("v0", "v1")}, batch_size=2)
+    tu.assign_non_tensor_data(validation_batch, "validate", True)  # as verl's _validate marks its batches
+    training_batch = TensorDict({"uid": NonTensorStack("t0")}, batch_size=1)
+
+    manager.generate_sequences(validation_batch)
+    manager.generate_sequences(training_batch)
+
+    assert [batch["validation"] for batch in dispatched] == [True, False]
+    assert dispatched[0]["validate"] is True and "validate" not in dispatched[1]

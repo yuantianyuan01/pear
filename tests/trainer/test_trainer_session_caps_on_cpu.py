@@ -28,6 +28,7 @@ from omegaconf import OmegaConf
 from tensordict import TensorDict
 
 import verl.trainer.ppo.v1.trainer_separate_async as upstream_module
+from pear.monitor.progress_tracker import ProgressTracker
 from pear.trainer import trainer as trainer_module
 from pear.trainer.replay_buffer import PearReplayBuffer
 from pear.trainer.trainer import PearTrainer, RestoredGroup
@@ -58,7 +59,7 @@ def restore(monkeypatch):
     """Runs _reissue_inflight_prompts on a restored partition; returns (prompts re-issued, keys cleared)."""
 
     def run(items: dict) -> tuple[int, set]:
-        tq = MagicMock(kv_list=MagicMock(return_value={"train": items}))
+        tq = _restored_tq(items)
         monkeypatch.setattr(trainer_base, "tq", tq)
         monkeypatch.setattr(trainer_module, "tq", tq)
         monkeypatch.setattr(trainer_module.tu, "assign_non_tensor_data", MagicMock())
@@ -67,6 +68,28 @@ def restore(monkeypatch):
         return reissued, {key for call in tq.kv_clear.call_args_list for key in call.kwargs["keys"]}
 
     return run
+
+
+@pytest.fixture(autouse=True)
+def told_outcomes(monkeypatch) -> list[dict]:
+    """What a re-issue told the progress tracker (a Ray actor otherwise) of its restored groups' stored sessions."""
+    told = []
+    monkeypatch.setattr(
+        ProgressTracker, "restore_groups", staticmethod(lambda tracker, outcomes: told.append(outcomes))
+    )
+    return told
+
+
+def _restored_tq(items: dict) -> MagicMock:
+    """The transfer queue of a restored partition, ``items`` its tags by key, each stored trajectory a failed episode."""
+
+    def kv_batch_get(keys: list[str], partition_id: str, select_fields: list[str] | None = None):
+        if select_fields == ["extra_fields"]:  # the successes the re-issue tells the progress tracker
+            extra_fields = [{"reward_extra_info": {"success": 0.0}}] * len(keys)
+            return {"extra_fields": SimpleNamespace(tolist=lambda: extra_fields)}
+        return MagicMock()
+
+    return MagicMock(kv_list=MagicMock(return_value={"train": items}), kv_batch_get=MagicMock(side_effect=kv_batch_get))
 
 
 def _trainer(max_inflight_sessions: int | None = None) -> SimpleNamespace:
@@ -80,6 +103,7 @@ def _trainer(max_inflight_sessions: int | None = None) -> SimpleNamespace:
             max_inflight_sessions=max_inflight_sessions, is_stale=lambda global_steps, prompt_global_steps: False
         ),
         _reissue_queue=[],
+        progress_tracker="the launch's progress tracker",
         INFLIGHT_PROMPT_STATUSES=PearTrainer.INFLIGHT_PROMPT_STATUSES,
         _tool_selections=PearTrainer._tool_selections,
         _take_tool_room=PearTrainer._take_tool_room,
@@ -105,19 +129,15 @@ def test_consumed_rows_are_dropped_and_stored_sessions_kept(restore):
 
 
 def test_session_cap_queues_restored_groups_instead_of_sending_them(monkeypatch):
-    tq = MagicMock(
-        kv_list=MagicMock(
-            return_value={
-                "train": {
-                    "pend": {"is_prompt": True, "status": "pending", "global_steps": 6},
-                    "run": {"is_prompt": True, "status": "running", "global_steps": 5},
-                    "run_0_0": {"status": "success"},
-                    "que": {"is_prompt": True, "status": "queued", "global_steps": 4},  # still queued at the save
-                    "fin": {"is_prompt": True, "status": "finished", "global_steps": 6},
-                    "fin_0_0": {},
-                }
-            }
-        )
+    tq = _restored_tq(
+        {
+            "pend": {"is_prompt": True, "status": "pending", "global_steps": 6},
+            "run": {"is_prompt": True, "status": "running", "global_steps": 5},
+            "run_0_0": {"status": "success"},
+            "que": {"is_prompt": True, "status": "queued", "global_steps": 4},  # still queued at the save
+            "fin": {"is_prompt": True, "status": "finished", "global_steps": 6},
+            "fin_0_0": {},
+        }
     )
     monkeypatch.setattr(trainer_base, "tq", tq)
     monkeypatch.setattr(trainer_module, "tq", tq)
@@ -137,16 +157,12 @@ def test_session_cap_queues_restored_groups_instead_of_sending_them(monkeypatch)
 def test_a_session_the_checkpoint_caught_mid_write_runs_again(monkeypatch):
     # the group's last session was being written at the save: its key holds no data and no tag, so the group is not
     # complete, the key goes and the session runs again
-    tq = MagicMock(
-        kv_list=MagicMock(
-            return_value={
-                "train": {
-                    "run": {"is_prompt": True, "status": "running", "global_steps": 6},
-                    "run_0_0": {"status": "success"},
-                    "run_1_0": {},
-                }
-            }
-        )
+    tq = _restored_tq(
+        {
+            "run": {"is_prompt": True, "status": "running", "global_steps": 6},
+            "run_0_0": {"status": "success"},
+            "run_1_0": {},
+        }
     )
     monkeypatch.setattr(trainer_base, "tq", tq)
     monkeypatch.setattr(trainer_module, "tq", tq)
@@ -250,15 +266,11 @@ def test_a_restored_group_whose_tool_has_no_room_keeps_its_place_in_the_queue(mo
 
 
 def test_restored_groups_keep_the_tool_selection_of_their_tags(monkeypatch):
-    tq = MagicMock(
-        kv_list=MagicMock(
-            return_value={
-                "train": {
-                    "sim": {"is_prompt": True, "status": "running", "global_steps": 6, "tool_selection": ["sim"]},
-                    "plain": {"is_prompt": True, "status": "pending", "global_steps": 6},
-                }
-            }
-        )
+    tq = _restored_tq(
+        {
+            "sim": {"is_prompt": True, "status": "running", "global_steps": 6, "tool_selection": ["sim"]},
+            "plain": {"is_prompt": True, "status": "pending", "global_steps": 6},
+        }
     )
     monkeypatch.setattr(trainer_base, "tq", tq)
     monkeypatch.setattr(trainer_module, "tq", tq)

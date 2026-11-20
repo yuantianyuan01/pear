@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import collections
+import os
 import time
 from typing import Any
 
 import ray
 
+from pear.monitor.rollout_window import RolloutWindows
 from pear.utils.logging_utils import get_logger
 from pear.utils.ray_utils import ON_RAY_HEAD
 
@@ -13,67 +14,106 @@ logger = get_logger(__name__)
 
 
 class ProgressTracker:
-    """Detached Ray actor (see ``handle``) holding one record per finished trajectory; the progress panel reads its
-    ``stats``."""
+    """The Ray actor of one launch, a training's or an evaluation's, counting the training trajectories it finished:
+    the launch's runner claims it as the launch begins (claim), under a name of the launch's run directory, and it ends
+    with the runner; the trainer begins its first step on it (begin_launch), the launch's agent loops report to it, the
+    trainer logs the window of each step (close_step) and the progress panel reads the window of the step under way
+    (stats), each window the episodes that ended since the previous step was logged (RolloutWindows)."""
 
-    NAME = "pear_progress"  # the actor's name in the Ray cluster
     NAMESPACE = "pear"  # its Ray namespace
+    NAME_PREFIX = "pear_progress:"  # its name: this, then its launch's run directory
+    CALL_TIMEOUT_S = 120.0  # for an answer to a call of the trainer or the panel: one that does not come raises
 
-    def __init__(self) -> None:
+    def __init__(self, rollout_n: int) -> None:
         self.start_time = time.time()
-        self.records: list[dict[str, Any]] = []
+        self.first_step: int | None = None  # the trainer's first step, once it began it (begin)
+        self.step: int | None = None  # the trainer's step under way, once it began its first
+        self.turn_n = 0  # the turns of the launch's episodes
+        self.windows = RolloutWindows(rollout_n)
 
     @classmethod
-    def report_trajectory(cls, record: dict[str, Any]) -> None:
-        """Fire-and-forget report from an agent loop at the end of a trajectory; never raises."""
+    def actor_name(cls, run_dir: str) -> str:
+        """The name of the tracker of the launch in ``run_dir`` (resolved as the recipes resolve a run's RUN)."""
+        return cls.NAME_PREFIX + os.path.realpath(run_dir)
+
+    @classmethod
+    def claim(cls, run_dir: str, rollout_n: int) -> ray.actor.ActorHandle:
+        """Called by a launch's runner as the launch begins, before it loads anything: the launch's tracker, which ends
+        with the caller's process or once this handle is gone. Its creation fails while another launch's tracker of the
+        run directory lives (a launch of the run that still runs)."""
+        actor_cls = ray.remote(num_cpus=0)(cls)
+
+        return actor_cls.options(name=cls.actor_name(run_dir), namespace=cls.NAMESPACE, resources=ON_RAY_HEAD).remote(
+            rollout_n
+        )
+
+    @classmethod
+    def lookup(cls, run_dir: str) -> ray.actor.ActorHandle | None:
+        """The tracker of the launch in ``run_dir``, None while it has none (before its runner claimed it, or once the
+        runner ended)."""
         try:
-            cls.handle().report.remote(record)
+            return ray.get_actor(cls.actor_name(run_dir), namespace=cls.NAMESPACE)
+        except ValueError:  # Ray's answer for a name it does not know
+            return None
+
+    @classmethod
+    def call(cls, tracker: ray.actor.ActorHandle, method: str, *args) -> Any:
+        """The answer of ``tracker`` to a call of ``method``: one that does not come within CALL_TIMEOUT_S raises."""
+        return ray.get(getattr(tracker, method).remote(*args), timeout=cls.CALL_TIMEOUT_S)
+
+    @classmethod
+    def report_trajectory(cls, run_dir: str, record: dict[str, Any]) -> None:
+        """Fire-and-forget report from an agent loop at the end of a training trajectory, to the tracker of its launch
+        (the run directory's); never raises."""
+        try:
+            tracker = cls.lookup(run_dir)
+            if tracker is None:
+                logger.warning("progress report lost: the launch in %s has no progress tracker", run_dir)
+                return
+            tracker.report.remote(record)
         except Exception as exc:  # progress must never fail a trajectory
             logger.warning("progress report failed: %s", exc)
 
-    def report(self, record: dict[str, Any]) -> None:
-        self.records.append(record)
-
-    def stats(self, rollout_n: int) -> dict[str, Any]:
-        """The latest step's trajectories: counts, end reasons, per-task successes and, by prompt uid, the judged groups
-        (every trajectory rewarded) and the kept ones (mixed rewards: what the DAPO filter keeps)."""
-        step = max((r["step"] for r in self.records), default=None)
-        step_records = [r for r in self.records if r["step"] == step]
-
-        groups: dict[Any, list[bool]] = collections.defaultdict(list)
-        tasks: dict[str, list[int]] = {}
-        for r in step_records:
-            groups[r["uid"]].append(bool(r["success"]))
-            counts = tasks.setdefault(r["task"], [0, 0])
-            counts[0] += 1
-            counts[1] += int(bool(r["success"]))
-
-        judged_groups = [g for g in groups.values() if len(g) == rollout_n]
-        kept_groups = [g for g in judged_groups if rollout_n == 1 or 0 < sum(g) < rollout_n]
-
-        return {
-            "started": self.start_time,
-            "step": step,
-            "finished": len(step_records),
-            "success": sum(int(bool(r["success"])) for r in step_records),
-            "accept": rollout_n * len(kept_groups),
-            "judged": len(judged_groups),
-            "accept_groups": len(kept_groups),
-            "zero": sum(1 for g in judged_groups if not any(g)),
-            "one": sum(1 for g in judged_groups if all(g)),
-            # avg@n: the mean pass rate over every judged group, the rejected all-zero and all-one ones included
-            "avg_at_n": sum(sum(g) / len(g) for g in judged_groups) / len(judged_groups) if judged_groups else None,
-            "turns": sum(int(r["num_chunks"]) for r in self.records),
-            "end_reason": dict(collections.Counter(r["end_reason"] for r in step_records)),
-            "tasks": tasks,
-        }
+    @classmethod
+    def begin_launch(cls, tracker: ray.actor.ActorHandle, step: int) -> None:
+        """Called by the trainer as it begins its first step, ``step``, before any of its episodes ends."""
+        cls.call(tracker, "begin", step)
 
     @classmethod
-    def handle(cls) -> ray.actor.ActorHandle:
-        """The cluster's tracker actor, created on first use (from any process of the Ray cluster)."""
-        actor_cls = ray.remote(num_cpus=0)(cls)
-        options = dict(
-            name=cls.NAME, namespace=cls.NAMESPACE, get_if_exists=True, lifetime="detached", resources=ON_RAY_HEAD
-        )
+    def restore_groups(cls, tracker: ray.actor.ActorHandle, prior_outcomes: dict[str, list[bool]]) -> None:
+        """Called by the trainer as it restores the prompt groups in flight at its checkpoint, before any of them runs
+        again: by uid, the successes of the sessions each had stored."""
+        cls.call(tracker, "restore", prior_outcomes)
 
-        return actor_cls.options(**options).remote()
+    @classmethod
+    def close_step(cls, tracker: ray.actor.ActorHandle, step: int) -> dict[str, Any]:
+        """Called by the trainer as it logs ``step``: the step's window, which ends here."""
+        return cls.call(tracker, "close", step)
+
+    def begin(self, step: int) -> None:
+        self.first_step = self.step = step
+
+    def report(self, record: dict[str, Any]) -> None:
+        self.windows.add(record)
+        self.turn_n += int(record["num_chunks"])
+
+    def restore(self, prior_outcomes: dict[str, list[bool]]) -> None:
+        self.windows.restore(prior_outcomes)
+
+    def close(self, step: int) -> dict[str, Any]:
+        stats = self.stats()
+        self.windows.close()
+        self.step = step + 1
+
+        return stats
+
+    def stats(self) -> dict[str, Any]:
+        """The step under way: its window's stats (RolloutWindows.stats), with the launch's start, its first step and
+        its turns so far."""
+        return {
+            "started": self.start_time,
+            "first_step": self.first_step,
+            "step": self.step,
+            "turns": self.turn_n,
+            **self.windows.stats(),
+        }
