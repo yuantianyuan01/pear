@@ -140,8 +140,11 @@ esac
 
         return [str(script.relative_to(root)) for script in scripts if cls.RAY_LAUNCH_MARK in script.read_text()]
 
-    def run(self, recipe: str, gpu: str, user_variables: dict[str, str] | None = None) -> RecipeLaunch:
-        """The launch of ``recipe`` on a cluster of ``gpu`` machines, with the ``user_variables`` a user gave it."""
+    def run(
+        self, recipe: str, gpu: str, user_variables: dict[str, str] | None = None, arguments: tuple[str, ...] = ()
+    ) -> RecipeLaunch:
+        """The launch of ``recipe`` on a cluster of ``gpu`` machines, with the ``user_variables`` and the extra
+        ``arguments`` (Hydra overrides) a user gave it."""
         name = f"{Path(recipe).stem}.{gpu}"
         record_dir = self.sandbox / "records" / name
         record_dir.mkdir(parents=True)
@@ -167,7 +170,7 @@ esac
         }
 
         process = subprocess.run(
-            ["bash", str(self.tree / recipe)],
+            ["bash", str(self.tree / recipe), *arguments],
             env={"PATH": f"{self.stand_ins}{os.pathsep}{self.SYSTEM_PATH}", **variables, **own_variables},
             capture_output=True,
             text=True,

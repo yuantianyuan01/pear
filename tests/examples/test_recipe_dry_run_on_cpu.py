@@ -11,6 +11,7 @@ from unittest import mock
 import pytest
 from omegaconf import OmegaConf
 
+from pear.trainer.config import RunConfig
 from recipe_dry_run import RecipeDryRun, RecipeDump, RecipeLaunch
 from repository import REPO
 from verl.utils.dataset.rl_dataset import get_dataset_class
@@ -55,6 +56,18 @@ TRAINING_SIZES = {
     "run_stage3.h100": (64, 32, 128),
 }
 EVALUATION_SIZES = {"gb300": (64, 64, 256), "h100": (64, 64, 256)}
+STAGE_1 = "examples/models/qwen3_8_27b_pear/train/run_stage1.sh"
+LIBERO_CONFIGS = REPO / "pear" / "envs" / "libero" / "configs"
+# the recipe's variables of a stage-1 run that validates on the held-out episodes and dumps a share of its groups, its
+# episodes in the stateful env with that env's tool
+VALIDATING_STAGE_1 = {
+    "EPISODES": str(LIBERO_CONFIGS / "libero_gso_train_stateful.json"),
+    "VAL_EPISODES": str(LIBERO_CONFIGS / "libero_gso_heldout_stateful.json"),
+    "TOOL_CONFIG": str(LIBERO_CONFIGS / "tool_config_stateful.yaml"),
+    "TEST_FREQ": "10",
+    "VAL_BEFORE_TRAIN": "true",
+    "DUMP_FRACTION": "0.05",
+}
 # the recipes whose user may give the Apps of a simulator server: the variable, and the tool config's own number
 APPS_VARIABLES = {
     "examples/models/qwen3_8_27b_pear/train/run_stage3.sh": ("ROBODOJO_APPS_PER_GPU", "8"),
@@ -151,6 +164,8 @@ def test_the_process_a_recipe_starts_has_a_gpu_machine_s_environment(launch, dry
     assert launch.environment["CUDA_CACHE_PATH"] == str(dry_run.local_dir / "cuda")
     assert int(launch.environment["CUDA_CACHE_MAXSIZE"]) == 4 * 1024**3
     assert launch.environment["HF_HOME"] == str(dry_run.work_dir / "cache" / "hf")
+    # the driver prints every line of the cluster's processes into train.log, whose readers count them
+    assert launch.environment["RAY_DEDUP_LOGS"] == "0"
 
 
 def test_the_workers_of_a_launch_get_every_variable_its_tools_read(composed):
@@ -226,3 +241,78 @@ def test_two_dumps_of_a_recipe_are_the_same_files(tmp_path):
     )
     assert files == ["config.txt", "environment.txt", "overrides.txt", "panel.txt"]
     assert (mismatched_files, missing_files) == ([], [])
+
+
+def test_stage_1_validates_on_the_held_out_episodes_and_dumps_a_share_of_its_groups_when_asked(tmp_path):
+    # the colocated B200 layout, the recipe's variables alone
+    launch = RecipeDryRun(REPO, tmp_path).run(STAGE_1, "b200_colocated", VALIDATING_STAGE_1)
+
+    composed = ComposedConfig(launch.composed_config)
+    assert composed.value("trainer.v1.trainer_mode") == "colocate_async"
+    assert composed.value("data.train_files") == [VALIDATING_STAGE_1["EPISODES"]]
+    assert composed.value("data.val_files") == [VALIDATING_STAGE_1["VAL_EPISODES"]]
+    assert (
+        {json.loads(Path(file).read_text())["env_class"] for key in EPISODE_FILE_KEYS for file in composed.value(key)}
+        == set(composed.tool_env_classes())
+        == {"pear.envs.libero.env.StatefulLiberoEnv"}
+    )
+    assert (composed.value("trainer.test_freq"), composed.value("trainer.val_before_train")) == (10, True)
+    assert composed.value("data.val_batch_size") is None  # the held-out episodes in one batch
+    assert composed.value("trajectory_dump.group_fraction") == 0.05
+    # the evaluation's sampling (pear/configs/embodied.yaml), one episode per starting point
+    val_kwargs = composed.value("actor_rollout_ref.rollout.val_kwargs")
+    assert {key: val_kwargs[key] for key in ("temperature", "top_p", "top_k", "n", "do_sample")} == {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": -1,
+        "n": 1,
+        "do_sample": True,
+    }
+
+
+def test_stage_1_takes_a_tool_config_an_override_names_over_its_variable(tmp_path):
+    # as a launch names it with an extra Hydra override, the recipe's TOOL_CONFIG left as it is
+    stateful_tool_config = str(LIBERO_CONFIGS / "tool_config_stateful.yaml")
+    variables = {key: VALIDATING_STAGE_1[key] for key in ("EPISODES", "VAL_EPISODES")}
+
+    launch = RecipeDryRun(REPO, tmp_path).run(
+        STAGE_1, "b200_colocated", variables, (f"{TOOL_CONFIG_KEY}={stateful_tool_config}",)
+    )
+
+    composed = ComposedConfig(launch.composed_config)
+    assert composed.value(TOOL_CONFIG_KEY) == stateful_tool_config
+    assert composed.tool_env_classes() == ["pear.envs.libero.env.StatefulLiberoEnv"]
+
+
+def test_stage_1_with_another_tool_config_and_the_default_validation_episodes_is_refused_naming_the_variable(tmp_path):
+    # the stateful env's tool and episodes, VAL_EPISODES left at LiberoEnv's: a mix the launch's entry point refuses
+    # before it starts anything, though the run never validates
+    variables = {
+        "TOOL_CONFIG": str(LIBERO_CONFIGS / "tool_config_stateful.yaml"),
+        "EPISODES": str(LIBERO_CONFIGS / "libero_gso_all_stateful.json"),
+        "TEST_FREQ": "-1",
+        "VAL_BEFORE_TRAIN": "false",
+    }
+    launch = RecipeDryRun(REPO, tmp_path).run(STAGE_1, "b200_colocated", variables)
+
+    with pytest.raises(ValueError) as refusal:
+        RunConfig(OmegaConf.create(launch.composed_config)).prepare()
+
+    assert "data.val_files (a recipe's VAL_EPISODES) has " in str(refusal.value)
+    assert str(refusal.value).endswith(
+        "set VAL_EPISODES to episode files of pear.envs.libero.env.StatefulLiberoEnv, or TOOL_CONFIG to a tool config "
+        "of pear.envs.libero.env.LiberoEnv"
+    )
+
+
+def test_stage_1_without_its_validation_and_dump_variables_runs_as_before(tmp_path):
+    dry_run = RecipeDryRun(REPO, tmp_path)
+
+    composed = ComposedConfig(dry_run.run(STAGE_1, "gb300").composed_config)
+
+    # libero_goal's trials 40-49, as the recipe's validation files before
+    assert composed.value("data.val_files") == [str(dry_run.tree / "pear/envs/libero/configs/libero_goal_val.json")]
+    # LiberoEnv's tool, as the recipe's tool config before
+    assert composed.value(TOOL_CONFIG_KEY) == str(dry_run.tree / "pear/envs/libero/configs/tool_config.yaml")
+    assert (composed.value("trainer.test_freq"), composed.value("trainer.val_before_train")) == (-1, False)
+    assert composed.value("trajectory_dump.group_fraction") == 0.0

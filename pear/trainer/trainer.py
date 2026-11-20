@@ -316,6 +316,38 @@ class PearTrainerMixin(SessionCapMixin):
 
         return len(reissue_groups) + self._submit_batch_to_rollout(self._stamped_batch(rows))
 
+    def _val_metrics_update(
+        self,
+        data_sources: list[str],
+        sample_uids: list[str],
+        reward_extra_infos_dict: dict[str, list],
+        sample_turns: list[int],
+        expected_acc_counts: dict[tuple[str, str], int] | None = None,
+    ) -> dict[str, float]:
+        """verl's validation metrics with the episodes' successes by data source (the rows' data_source) and over all,
+        as counts and rates (val-success/<source>/{episodes,successes,rate}), and the episodes lost to a failed session,
+        which none of them counts (val-success/lost_episodes)."""
+        metrics = super()._val_metrics_update(
+            data_sources, sample_uids, reward_extra_infos_dict, sample_turns, expected_acc_counts=expected_acc_counts
+        )
+
+        # a finished episode's success (PearAgentLoop.run's reward_extra_info), by its row's data source
+        successes_by_source = defaultdict(list)
+        for data_source, success in zip(data_sources, reward_extra_infos_dict["success"], strict=True):
+            successes_by_source[str(data_source)].append(float(success))
+        if data_sources:  # none when every session failed: lost_episodes alone tells it
+            successes_by_source["all"] = [s for successes in successes_by_source.values() for s in successes]
+
+        summary = {}
+        for source, successes in successes_by_source.items():
+            summary[f"val-success/{source}/episodes"] = len(successes)
+            summary[f"val-success/{source}/successes"] = int(sum(successes))
+            summary[f"val-success/{source}/rate"] = sum(successes) / len(successes)
+        summary["val-success/lost_episodes"] = sum(expected_acc_counts.values()) - len(data_sources)
+        logger.info("Validation at step %d: %s", self.global_steps, summary)
+
+        return {**metrics, **summary}
+
     def _compute_metrics(
         self, batch: KVBatchMeta, metrics: dict, timing_raw: dict, global_steps: int, epoch: int
     ) -> None:

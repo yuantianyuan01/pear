@@ -31,6 +31,10 @@ TOOL_CONFIG=${TOOL_CONFIG:-$ROOT/pear/envs/libero/configs/tool_config.yaml}
 EPISODES=${EPISODES:-$ROOT/pear/envs/libero/configs/libero_gso_all.json}
 # the validation's episodes, comma-separated too: by default libero_goal's trials 40-49
 VAL_EPISODES=${VAL_EPISODES:-$ROOT/pear/envs/libero/configs/libero_goal_val.json}
+# a validation every TEST_FREQ steps and at the last one (-1: none), one more before the first step with
+# VAL_BEFORE_TRAIN=true; its success rates go to the metrics as val-success/<suite>/rate and val-success/all/rate
+TEST_FREQ=${TEST_FREQ:--1}
+VAL_BEFORE_TRAIN=${VAL_BEFORE_TRAIN:-false}
 # the share of the prompt groups whose episodes are written whole, a JSON line each, to RUN/trajectories; above 0 every
 # validation episode is written too (0: none)
 DUMP_FRACTION=${DUMP_FRACTION:-0}
@@ -72,6 +76,8 @@ DATA_ARGS=(
   # the episode files, turned into rows by pear/agent_loop/dataset.py
   "data.train_files=[$EPISODES]"
   "data.val_files=[$VAL_EPISODES]"
+  # a validation's episodes in one batch: verl waits for every episode of a batch before it sends the next
+  data.val_batch_size=null
   data.max_prompt_length="$MAX_PROMPT"
   data.max_response_length="$MAX_RESPONSE"
   data.train_batch_size="$BATCH"
@@ -97,6 +103,8 @@ TRAINER_ARGS=(
   trainer.n_gpus_per_node="$GPUS_PER_NODE"
   trainer.nnodes="$TRAINER_NNODES"
   trainer.validation_data_dir="$RUN/val_dumps"
+  trainer.test_freq="$TEST_FREQ"
+  trainer.val_before_train="$VAL_BEFORE_TRAIN"
   trajectory_dump.group_fraction="$DUMP_FRACTION"
   trainer.total_training_steps="$STEPS"
   trainer.total_epochs="$EPOCHS"
