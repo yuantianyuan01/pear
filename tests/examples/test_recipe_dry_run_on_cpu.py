@@ -14,6 +14,7 @@ from omegaconf import OmegaConf
 from pear.trainer.config import RunConfig
 from recipe_dry_run import RecipeDryRun, RecipeDump, RecipeLaunch
 from repository import REPO
+from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.dataset.rl_dataset import get_dataset_class
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="the recipes call GNU readlink")
@@ -324,3 +325,17 @@ def test_stage_1_without_its_validation_and_dump_variables_runs_as_before(tmp_pa
     assert composed.value("trajectory_dump.group_fraction") == 0.0
     # every episode's frames, saved by default (SAVE_FRAMES)
     assert composed.value("episode_frames.save") is True
+
+
+@pytest.mark.parametrize("variables, freeze", [({}, False), ({"FREEZE_VISION": "true"}, True)])
+def test_stage_1_freezes_the_vision_tower_when_asked_and_trains_it_by_default(tmp_path, variables, freeze):
+    launch = RecipeDryRun(REPO, tmp_path).run(STAGE_1, "b200_colocated", variables)
+
+    # the actor's config as the workers build it, with the FSDP2 engine's own
+    actor = omega_conf_to_dataclass(OmegaConf.create(launch.composed_config).actor_rollout_ref.actor)
+    assert (actor.freeze_vision_tower, actor.engine.freeze_vision_tower) == (freeze, freeze)
+
+
+def test_stage_1_refuses_a_freeze_of_the_vision_tower_other_than_true_or_false(tmp_path):
+    with pytest.raises(RuntimeError, match="FREEZE_VISION=yes: true or false"):
+        RecipeDryRun(REPO, tmp_path).run(STAGE_1, "b200_colocated", {"FREEZE_VISION": "yes"})

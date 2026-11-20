@@ -41,6 +41,10 @@ DUMP_FRACTION=${DUMP_FRACTION:-0}
 # every episode's camera frames as the model saw them turn by turn, training's and validation's, one file per episode
 # in RUN/frames/<UTC hour>/<episode uid>.zip (JPEG q90: ~1.7 MiB per LIBERO episode, ~3 GB per step); false: none
 SAVE_FRAMES=${SAVE_FRAMES:-true}
+# true: the vision tower (model.visual: its patch embedding, blocks and merger) keeps its weights: no gradient, no
+# optimizer state, no update (actor.freeze_vision_tower). A frozen run resumes from a checkpoint of an unfrozen one, the
+# tower's optimizer state left out, and from its own; a frozen run's checkpoint resumes only frozen
+FREEZE_VISION=${FREEZE_VISION:-false}
 # upper bounds: a run ends when you stop it
 STEPS=${STEPS:-1000}
 EPOCHS=${EPOCHS:-100}
@@ -64,6 +68,13 @@ MAX_MODEL_LEN=$((MAX_PROMPT + MAX_RESPONSE))
 source "$ROOT/examples/models/qwen3_8_27b_pear/qwen3_8_27b.sh"
 
 # ---- derived ----
+case "$FREEZE_VISION" in
+  true | false) ;;
+  *)
+    echo "FREEZE_VISION=$FREEZE_VISION: true or false"
+    exit 1
+    ;;
+esac
 # one 512 x 512 LIBERO frame in the model's tokens
 IMAGE_TOKENS=$(model_image_tokens 512 512)
 # images in one prompt: only the token budget bounds the observations
@@ -98,6 +109,7 @@ ROLLOUT_ARGS=(
 ACTOR_ARGS=(
   # the actor's update: the step's batch as one mini-batch
   actor_rollout_ref.actor.ppo_mini_batch_size="$BATCH"
+  actor_rollout_ref.actor.freeze_vision_tower="$FREEZE_VISION"
 )
 
 TRAINER_ARGS=(
