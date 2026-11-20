@@ -1,0 +1,429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [ckpt] feat: an HSDP checkpoint resumes with another number
+ of replicas, its files named by the saved world size
+
+FSDPCheckpointManager named the files it loads by this run's world size and refused a checkpoint of another one, so a
+resume on more trainer machines took a script that linked the files under the new names and rewrote
+fsdp_config.json. load_checkpoint now names them by the world size the checkpoint's fsdp_config.json records:
+- the model and the optimizer: the replica-0 file at this rank's shard position, as before (_shard_file_rank), put
+  on this run's mesh (_on_current_mesh);
+- the extra state (lr scheduler, RNG): that of saved rank rank % saved_world_size, beyond the saved world size the
+  saved rank at the same shard position. Ranks saved_world_size apart start from one RNG state; every rank's lr
+  scheduler state must equal saved rank 0's, the one a resume in the saved world size loads there.
+A resume in another world size needs HSDP (FSDP2 on a 2D mesh, the replicas on dim 0) with the saved number of
+shards. fsdp_config.json now records the mesh shape (mesh_shape), and a checkpoint of another one is refused before a
+file loads; a checkpoint saved before it did is checked on its DTensors' meshes as they load (remesh_state_dict). A
+resume in the saved world size loads the same files as before.
+---
+ ...sdp_hsdp_resume_other_world_size_on_cpu.py | 187 ++++++++++++++++++
+ .../utils/ckpt/test_fsdp_world_size_on_cpu.py |  12 +-
+ .../checkpoint/fsdp_checkpoint_manager.py     |  84 ++++++--
+ 3 files changed, 265 insertions(+), 18 deletions(-)
+ create mode 100644 tests/utils/ckpt/test_fsdp_hsdp_resume_other_world_size_on_cpu.py
+
+diff --git a/tests/utils/ckpt/test_fsdp_hsdp_resume_other_world_size_on_cpu.py b/tests/utils/ckpt/test_fsdp_hsdp_resume_other_world_size_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..45a78df3156801b52aec76479844d41c62cc824b
+--- /dev/null
++++ b/tests/utils/ckpt/test_fsdp_hsdp_resume_other_world_size_on_cpu.py
+@@ -0,0 +1,187 @@
++"""Under HSDP a checkpoint of 2 replicas x 4 shards (world 8) resumes in another world size through
++FSDPCheckpointManager.load_checkpoint: with 4 replicas (world 16) and with 1 (world 4), whether its fsdp_config.json
++records the mesh shape or, saved before it did, not. The model and optimizer come from the replica-0 file of each shard
++position, the extra state from saved rank rank % 8. A run on another number of shards (2 x 2) is refused."""
++
++import json
++import os
++import re
++import shutil
++
++import pytest
++import torch
++import torch.distributed as dist
++import torch.multiprocessing as mp
++from torch.distributed.device_mesh import init_device_mesh
++from torch.distributed.fsdp import fully_shard
++from torch.optim.lr_scheduler import LambdaLR
++from transformers import LlamaConfig, LlamaForCausalLM
++
++from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
++
++SAVED_REPLICAS, SHARDS = 2, 4
++SAVED_WORLD = SAVED_REPLICAS * SHARDS
++RNG_SEED = 1000  # saved rank r saves the CPU RNG state of seed RNG_SEED + r
++
++
++def _build(replicas, shards, seed):
++    """A tiny Llama under FSDP2 on a (replicas, shards) mesh, its AdamW and an lr schedule."""
++    torch.manual_seed(seed)
++    config = LlamaConfig(
++        vocab_size=64,
++        hidden_size=16,
++        intermediate_size=32,
++        num_hidden_layers=2,
++        num_attention_heads=2,
++        num_key_value_heads=2,
++    )
++    model = LlamaForCausalLM(config)
++    mesh = init_device_mesh("cpu", (replicas, shards), mesh_dim_names=("ddp", "fsdp"))
++    for layer in model.model.layers:
++        fully_shard(layer, mesh=mesh)
++    fully_shard(model, mesh=mesh)
++    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
++    return model, optimizer, LambdaLR(optimizer, lambda step: 1 / (step + 1))
++
++
++def _state(model, optimizer, lr_scheduler):
++    """The full parameters and first moments (collectives: every rank takes them) and the lr scheduler state."""
++    params = list(model.parameters())
++    return {
++        "params": [p.full_tensor() for p in params],
++        "exp_avg": [optimizer.state[p]["exp_avg"].full_tensor() for p in params],
++        "lr_scheduler": lr_scheduler.state_dict(),
++    }
++
++
++def _save(rank, world_size, rendezvous_file, ckpt_dir, saved_state_path):
++    dist.init_process_group("gloo", init_method=f"file://{rendezvous_file}", rank=rank, world_size=world_size)
++    try:
++        # one step: the optimizer and the schedule hold state, every replica the same parameters
++        model, optimizer, lr_scheduler = _build(SAVED_REPLICAS, SHARDS, seed=0)
++        ids = torch.arange(8).view(1, 8)
++        model(input_ids=ids, labels=ids).loss.backward()
++        optimizer.step()
++        lr_scheduler.step()
++        state = _state(model, optimizer, lr_scheduler)
++        if rank == 0:
++            torch.save(state, saved_state_path)
++        torch.manual_seed(RNG_SEED + rank)
++        FSDPCheckpointManager(model, optimizer, lr_scheduler).save_checkpoint(ckpt_dir, global_step=1)
++    finally:
++        dist.destroy_process_group()
++
++
++def _resume(rank, world_size, rendezvous_file, ckpt_dir, replicas, shards, results_dir):
++    dist.init_process_group("gloo", init_method=f"file://{rendezvous_file}", rank=rank, world_size=world_size)
++    try:
++        model, optimizer, lr_scheduler = _build(replicas, shards, seed=1)  # other weights until loaded
++        try:
++            FSDPCheckpointManager(model, optimizer, lr_scheduler).load_checkpoint(ckpt_dir)
++        except ValueError as error:
++            result = {"refused": str(error)}
++        else:
++            result = {"rng": torch.rand(4), **_state(model, optimizer, lr_scheduler)}
++        torch.save(result, os.path.join(results_dir, f"{rank}.pt"))
++    finally:
++        dist.destroy_process_group()
++
++
++def _run_resume(ckpt_dir, replicas, shards, tmp_path):
++    """Each rank's result of a resume from ``ckpt_dir`` on a (replicas, shards) mesh."""
++    world_size = replicas * shards
++    results_dir = tmp_path / "results"
++    results_dir.mkdir()
++    mp.spawn(
++        _resume,
++        args=(world_size, str(tmp_path / "rdzv"), str(ckpt_dir), replicas, shards, str(results_dir)),
++        nprocs=world_size,
++        join=True,
++    )
++    return [torch.load(results_dir / f"{rank}.pt", weights_only=False) for rank in range(world_size)]
++
++
++@pytest.fixture(scope="module")
++def saved(tmp_path_factory):
++    """The checkpoints of world 8 = 2 replicas x 4 shards, by whether fsdp_config.json records the mesh shape (a copy
++    without it is one saved before it did), and the full state they hold."""
++    root = tmp_path_factory.mktemp("hsdp_2x4")
++    recorded = root / "recorded"
++    mp.spawn(
++        _save,
++        args=(SAVED_WORLD, str(root / "rdzv"), str(recorded), str(root / "state.pt")),
++        nprocs=SAVED_WORLD,
++        join=True,
++    )
++
++    files = sorted(os.listdir(recorded))
++    # replica 0 (ranks 0-3) writes the model and optimizer shards, every rank its extra state
++    assert [f for f in files if f.startswith(("model_", "optim_"))] == [
++        f"{kind}_world_size_{SAVED_WORLD}_rank_{rank}.pt" for kind in ("model", "optim") for rank in range(SHARDS)
++    ]
++    assert [f for f in files if f.startswith("extra_state_")] == [
++        f"extra_state_world_size_{SAVED_WORLD}_rank_{rank}.pt" for rank in range(SAVED_WORLD)
++    ]
++    config = json.loads((recorded / "fsdp_config.json").read_text())
++    assert config == {"FSDP_version": 2, "world_size": SAVED_WORLD, "mesh_shape": [SAVED_REPLICAS, SHARDS]}
++
++    unrecorded = root / "unrecorded"
++    shutil.copytree(recorded, unrecorded)
++    del config["mesh_shape"]
++    (unrecorded / "fsdp_config.json").write_text(json.dumps(config))
++    return {"recorded": recorded, "unrecorded": unrecorded}, torch.load(root / "state.pt", weights_only=False)
++
++
++@pytest.mark.parametrize("mesh_shape", ["recorded", "unrecorded"])
++@pytest.mark.parametrize("replicas", [4, 1])
++def test_a_checkpoint_of_two_hsdp_replicas_resumes_with_another_number_of_replicas(
++    saved, tmp_path, mesh_shape, replicas
++):
++    checkpoints, saved_state = saved
++
++    results = _run_resume(checkpoints[mesh_shape], replicas, SHARDS, tmp_path)
++
++    for rank, result in enumerate(results):
++        assert set(result) == {"rng", "params", "exp_avg", "lr_scheduler"}, result
++        assert all(torch.equal(a, b) for a, b in zip(result["params"], saved_state["params"], strict=True))
++        assert all(torch.equal(a, b) for a, b in zip(result["exp_avg"], saved_state["exp_avg"], strict=True))
++        assert result["lr_scheduler"] == saved_state["lr_scheduler"]
++        # the extra state of saved rank rank % 8: beyond the saved world size the saved rank at the same shard position
++        expected_rng = torch.rand(4, generator=torch.Generator().manual_seed(RNG_SEED + rank % SAVED_WORLD))
++        assert torch.equal(result["rng"], expected_rng)
++
++
++@pytest.mark.parametrize(
++    "mesh_shape, refusal",
++    [
++        # refused from fsdp_config.json, before a file loads
++        ("recorded", r"saved on mesh \[2, 4\] and this run is on mesh \[2, 2\]: only the number of HSDP replicas"),
++        # refused from the saved DTensors' mesh
++        ("unrecorded", r"a DTensor on mesh \(2, 4\) cannot go on mesh \(2, 2\): only the replica dim may differ"),
++    ],
++)
++def test_a_checkpoint_of_four_shards_is_refused_on_two(saved, tmp_path, mesh_shape, refusal):
++    checkpoints, _ = saved
++
++    results = _run_resume(checkpoints[mesh_shape], 2, 2, tmp_path)
++
++    assert all(re.search(refusal, result["refused"]) for result in results), results
++
++
++def test_an_lr_scheduler_state_other_than_saved_rank_0s_is_refused(tmp_path):
++    ckpt_dir = tmp_path / "ckpt"
++    ckpt_dir.mkdir()
++    (ckpt_dir / "fsdp_config.json").write_text(json.dumps({"FSDP_version": 2, "world_size": 8, "mesh_shape": [8, 1]}))
++    for rank, last_epoch in ((0, 3), (1, 4)):
++        torch.save({"lr_scheduler": {"last_epoch": last_epoch}}, ckpt_dir / f"extra_state_world_size_8_rank_{rank}.pt")
++
++    dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'rdzv'}", rank=0, world_size=1)
++    try:
++        mesh = init_device_mesh("cpu", (1, 1), mesh_dim_names=("ddp", "fsdp"))
++        model = fully_shard(torch.nn.Linear(2, 2), mesh=mesh)
++        manager = FSDPCheckpointManager(model, None, checkpoint_config={"load_contents": ["extra"]})
++        manager.rank, manager.world_size = 9, 16  # rank 9 of 16 replicas of one shard: saved rank 1's extra state
++        with pytest.raises(ValueError, match="lr scheduler state of .*_rank_1.pt differs from the one of .*_rank_0.pt"):
++            manager.load_checkpoint(str(ckpt_dir))
++    finally:
++        dist.destroy_process_group()
+diff --git a/tests/utils/ckpt/test_fsdp_world_size_on_cpu.py b/tests/utils/ckpt/test_fsdp_world_size_on_cpu.py
+index 0ff1131f8d251408835924310330bde50726180a..aac44fdd8b499021bb83020475bfd6f1e41249c0 100644
+--- a/tests/utils/ckpt/test_fsdp_world_size_on_cpu.py
++++ b/tests/utils/ckpt/test_fsdp_world_size_on_cpu.py
+@@ -1,6 +1,7 @@
+ import json
+ 
+ import pytest
++import torch
+ 
+ from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
+ 
+@@ -8,18 +9,19 @@ from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
+ def _manager(world_size):
+     manager = FSDPCheckpointManager.__new__(FSDPCheckpointManager)
+     manager.world_size = world_size
++    manager.model = torch.nn.Linear(2, 2)  # no DTensor parameters: not HSDP
+     return manager
+ 
+ 
+-def test_a_checkpoint_of_another_world_size_is_refused_with_both_sizes(tmp_path):
++def test_a_checkpoint_of_another_world_size_is_refused_with_both_sizes_without_hsdp(tmp_path):
+     (tmp_path / "fsdp_config.json").write_text(json.dumps({"FSDP_version": 2, "world_size": 8}))
+ 
+-    with pytest.raises(ValueError, match="saved by 8 trainer processes and this run has 16"):
++    with pytest.raises(ValueError, match="saved by 8 trainer processes and this run has 16: .* needs HSDP"):
+         _manager(16).load_checkpoint(str(tmp_path))
+ 
+ 
+-def test_a_checkpoint_of_this_world_size_or_without_its_config_passes_the_check(tmp_path):
+-    _manager(8)._require_saved_world_size(str(tmp_path))
++def test_a_checkpoint_of_this_world_size_or_without_its_config_is_named_by_this_world_size(tmp_path):
++    assert _manager(8)._saved_world_size(str(tmp_path)) == 8
+ 
+     (tmp_path / "fsdp_config.json").write_text(json.dumps({"FSDP_version": 2, "world_size": 8}))
+-    _manager(8)._require_saved_world_size(str(tmp_path))
++    assert _manager(8)._saved_world_size(str(tmp_path)) == 8
+diff --git a/verl/utils/checkpoint/fsdp_checkpoint_manager.py b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
+index bc0a112c20df7f51a7a87b5a09476623b9046094..e29ffccc4d29188ea5a5dcdd38a938200c9f1508 100644
+--- a/verl/utils/checkpoint/fsdp_checkpoint_manager.py
++++ b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
+@@ -49,10 +49,13 @@ class FSDPConfig:
+     Args:
+         FSDP_version (int): Version of FSDP being used.
+         world_size (int): Number of processes in the distributed training setup.
++        mesh_shape (list[int] | None): Shape of the device mesh of the model's DTensor parameters (FSDP2), [replicas,
++            shards] under HSDP; None without DTensor parameters (FSDP1).
+     """
+ 
+     FSDP_version: int
+     world_size: int
++    mesh_shape: Optional[list[int]]
+ 
+ 
+ class FSDPCheckpointManager(BaseCheckpointManager):
+@@ -174,20 +177,43 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+         )
+         return {**current_state_dict, **state_dict}
+ 
+-    def _require_saved_world_size(self, local_path: str) -> None:
+-        """Raise unless the checkpoint was saved by this world size, by which its shard files are named."""
++    def _saved_world_size(self, local_path: str) -> int:
++        """The world size the checkpoint at ``local_path`` was saved by, which names its files.
++
++        A checkpoint of another world size loads only under HSDP (FSDP2 on a 2D mesh, the replicas on dim 0) with
++        another number of replicas of the same shards: the replica-0 files hold the whole model and optimizer
++        (_shard_file_rank, _on_current_mesh). Its mesh is checked here when fsdp_config.json records it (mesh_shape);
++        for a checkpoint saved before it did, on the saved DTensors' meshes as the shard files load (remesh_state_dict),
++        where a rank whose shard position such a checkpoint has no file for stops at the file it misses. Anything else
++        is refused."""
+         fsdp_config_path = os.path.join(local_path, "fsdp_config.json")
+-        # a remote path, or a checkpoint saved without its config: the load goes on and names the file it misses
++        # a remote path, or a checkpoint saved without its config: the load goes on with this world size and names the
++        # file it misses
+         if not os.path.exists(fsdp_config_path):
+-            return
++            return self.world_size
+ 
+         with open(fsdp_config_path) as f:
+-            saved_world_size = json.load(f)["world_size"]
+-        if saved_world_size != self.world_size:
++            saved_config = json.load(f)
++        saved_world_size = saved_config["world_size"]
++        if saved_world_size == self.world_size:
++            return saved_world_size
++
++        mesh = self._device_mesh()
++        if mesh is None or mesh.ndim != 2:
+             raise ValueError(
+                 f"the checkpoint {local_path} was saved by {saved_world_size} trainer processes and this run has "
+-                f"{self.world_size}: its shard files are named by that world size, so a resume needs the same number"
++                f"{self.world_size}: a resume in another world size needs HSDP (FSDP2 on a 2D mesh, replicas x "
++                f"shards), and this run's parameters are on "
++                f"{'no device mesh' if mesh is None else f'mesh {list(mesh.shape)}'}"
+             )
++        if "mesh_shape" in saved_config:
++            saved_mesh_shape = saved_config["mesh_shape"]
++            if saved_mesh_shape is None or len(saved_mesh_shape) != 2 or saved_mesh_shape[1] != mesh.shape[1]:
++                raise ValueError(
++                    f"the checkpoint {local_path} was saved on mesh {saved_mesh_shape} and this run is on mesh "
++                    f"{list(mesh.shape)}: only the number of HSDP replicas (mesh dim 0) may differ"
++                )
++        return saved_world_size
+ 
+     def load_checkpoint(self, local_path: str, hdfs_path: str = None, del_local_after_load=False):
+         """
+@@ -197,6 +223,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+           - model and optimizer shards
+           - extra state dict (scheduler + RNG)
+ 
++        The files are named by the world size the checkpoint was saved by (_saved_world_size): under HSDP a checkpoint
++        saved with another number of replicas loads too.
++
+         Args:
+             local_path: Directory with per-rank checkpoint files.
+             hdfs_path: Unused (for API compatibility).
+@@ -204,7 +233,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+         """
+         if local_path is None:
+             return
+-        self._require_saved_world_size(local_path)
++        saved_world_size = self._saved_world_size(local_path)
+         self.register_existing_checkpoints(local_path)
+ 
+         # check if the checkpoint_load_contents is valid
+@@ -229,7 +258,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+         shard_rank = self._shard_file_rank()
+         with get_fsdp_state_ctx(self.model, StateDictType.SHARDED_STATE_DICT, state_dict_cfg, optim_cfg):
+             if self.should_load_model:
+-                remote_model_path = os.path.join(local_path, f"model_world_size_{self.world_size}_rank_{shard_rank}.pt")
++                remote_model_path = os.path.join(
++                    local_path, f"model_world_size_{saved_world_size}_rank_{shard_rank}.pt"
++                )
+                 local_model_path = copy_to_local(remote_model_path)
+                 model_state_dict = torch.load(local_model_path, weights_only=False)
+                 if self.is_lora_only_state_dict(model_state_dict):
+@@ -249,7 +280,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+                     log_with_rank(f"Loaded model from {remote_model_path}", rank=self.rank, logger=logger)
+ 
+             if self.should_load_optimizer:
+-                remote_optim_path = os.path.join(local_path, f"optim_world_size_{self.world_size}_rank_{shard_rank}.pt")
++                remote_optim_path = os.path.join(
++                    local_path, f"optim_world_size_{saved_world_size}_rank_{shard_rank}.pt"
++                )
+                 local_optim_path = copy_to_local(remote_optim_path)
+                 optimizer_state_dict = torch.load(local_optim_path, weights_only=False)
+                 optimizer_state_dict = self._backfill_optimizer_state(self._on_current_mesh(optimizer_state_dict))
+@@ -257,11 +290,27 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+                 log_with_rank(f"Loaded optimizer from {remote_optim_path}", rank=self.rank, logger=logger)
+ 
+         if self.should_load_extra:
++            # the extra state (lr scheduler, RNG) of saved rank rank % saved_world_size: this rank's own in a resume of
++            # the saved world size; with more HSDP replicas, beyond the saved world size the saved rank at the same
++            # shard position (the replica index modulo the saved replicas), so ranks saved_world_size apart start from
++            # one RNG state
++            extra_state_rank = self.rank % saved_world_size
+             remote_extra_state_path = os.path.join(
+-                local_path, f"extra_state_world_size_{self.world_size}_rank_{self.rank}.pt"
++                local_path, f"extra_state_world_size_{saved_world_size}_rank_{extra_state_rank}.pt"
+             )
+             local_extra_state_path = copy_to_local(remote_extra_state_path)
+             extra_state_dict = torch.load(local_extra_state_path, weights_only=False)
++            if saved_world_size != self.world_size:
++                # the lr scheduler state is the same on every saved rank: the one rank 0 loads in a resume of any size
++                rank_0_extra_state_path = os.path.join(
++                    local_path, f"extra_state_world_size_{saved_world_size}_rank_0.pt"
++                )
++                rank_0_lr_scheduler_state = torch.load(rank_0_extra_state_path, weights_only=False)["lr_scheduler"]
++                if extra_state_dict["lr_scheduler"] != rank_0_lr_scheduler_state:
++                    raise ValueError(
++                        f"the lr scheduler state of {remote_extra_state_path} differs from the one of "
++                        f"{rank_0_extra_state_path}, which a resume in the saved world size loads on rank 0"
++                    )
+             # recover random state
+             if "rng" in extra_state_dict:
+                 # 'rng' may not exist for backward compatibility
+@@ -293,13 +342,20 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+         dim 0) a checkpoint saved with another number of replicas holds the same shards along the shard dim (the files
+         are picked by _shard_file_rank), but its DTensors carry the mesh they were saved on, which load_state_dict
+         refuses to copy from; each such DTensor keeps its local shard and takes this run's mesh."""
++        mesh = self._device_mesh()
++        if mesh is None:
++            return state_dict  # no DTensor parameters (FSDP1): the files hold this rank's shards as they are
++        return remesh_state_dict(state_dict, mesh)
++
++    def _device_mesh(self):
++        """The device mesh of the model's DTensor parameters (FSDP2), or None when it has none (FSDP1)."""
+         meshes = {p.device_mesh for p in self.model.parameters() if isinstance(p, DTensor)}
+         if not meshes:
+-            return state_dict  # no DTensor parameters (FSDP1): the files hold this rank's shards as they are
++            return None
+         if len(meshes) != 1:
+             raise ValueError(f"the model's DTensor parameters are on {len(meshes)} device meshes, not one")
+         [mesh] = meshes
+-        return remesh_state_dict(state_dict, mesh)
++        return mesh
+ 
+     def _shard_file_rank(self) -> int:
+         """The rank whose model and optimizer files hold this rank's shards."""
+@@ -452,9 +508,11 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+ 
+             # Also save runtime FSDP config
+             fsdp_config_path = os.path.join(local_path, "fsdp_config.json")
++            mesh = self._device_mesh()
+             fsdp_config = FSDPConfig(
+                 FSDP_version=fsdp_version(self.model),
+                 world_size=self.world_size,
++                mesh_shape=None if mesh is None else list(mesh.shape),
+             )
+             with open(fsdp_config_path, "w") as f:
+                 json.dump(asdict(fsdp_config), f, indent=4)
