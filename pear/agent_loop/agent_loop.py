@@ -12,6 +12,7 @@ import numpy as np
 from pear.agent_loop.episode import EndReason, Episode
 from pear.agent_loop.protocol import InvalidAction
 from pear.agent_loop.tool_parser import NoToolCall
+from pear.monitor.behavior import ONE_ARM_SCHEMA, move, turn_coords
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.sim.env import EpisodeLost
 from pear.utils.file_utils import append_line
@@ -48,6 +49,7 @@ class PearAgentLoop(ToolAgentLoop):
         # the episode's turns as the trajectory dump writes them, each with its generated tokens (a turn's text once
         # the episode is dumped)
         self.turns: list[dict[str, Any]] = []
+        self.turn_coords: list[int] = []  # the pixel coordinates in each turn's thinking (pear.monitor.behavior)
         # the token that closes a turn's thinking: the family's parser's THINK_END, one token of the model's vocabulary
         # (an unknown token converts to the tokenizer's unknown one, or to None); a family without THINK_END does not
         # think, and has none
@@ -72,7 +74,7 @@ class PearAgentLoop(ToolAgentLoop):
         # trajectory starts over in a new episode, the lost run discarded
         for restart in range(self.MAX_RESTARTS + 1):
             self.episode, self.end_reason = Episode(json.loads(kwargs["extra_info"]["env"])), None
-            self.turns = []
+            self.turns, self.turn_coords = [], []
             try:
                 output = await super().run(sampling_params, **kwargs)
                 break
@@ -129,7 +131,20 @@ class PearAgentLoop(ToolAgentLoop):
         }
         logger.warning("EPISODE_END %s", record)
         if not validation:  # to the tracker of the launch, which runs in the run's directory
-            ProgressTracker.report_trajectory(self.config.run_dir, record)
+            # with what the grounding and movement metrics read of the episode (pear.monitor.behavior), which the log
+            # line leaves out: the actions the environment carried out are the turns' with an action and no parse
+            # failure (an action that is none of the schema's has one), and the outcomes its controller names, a
+            # family of one arm's alone
+            moves, outcomes = [], []
+            if self.tool.env_class.SCHEMA == ONE_ARM_SCHEMA:
+                moves = [
+                    move(turn["action"], turn["executed"], turn["outcome"])
+                    for turn in self.turns
+                    if turn["action"] is not None and turn["parse_failure"] is None
+                ]
+                outcomes = list(self.tool.env_class.OUTCOMES)
+            behavior = {"turn_coords": self.turn_coords, "moves": moves, "outcomes": outcomes}
+            ProgressTracker.report_trajectory(self.config.run_dir, {**record, **behavior})
 
         if self.dumps_group(kwargs["uid"], validation, float(self.config.trajectory_dump.group_fraction)):
             # the policy versions are the replicas' weights (the trainer's step that made them) at the episode's first
@@ -216,8 +231,9 @@ class PearAgentLoop(ToolAgentLoop):
         await super()._handle_generating_state(
             agent_data, {**sampling_params, "max_tokens": max_tokens}, ignore_termination
         )
-        # the turn's text, which the turn log writes
+        # the turn's text, which the turn log writes and whose thinking's pixel coordinates the grounding metrics count
         text = await self.loop.run_in_executor(None, self.tokenizer.decode, agent_data.response_ids)
+        self.turn_coords.append(turn_coords(text, self.tool_parser.THINK_END))
         self._log_turn(text)
         token_ids = np.asarray(agent_data.response_ids, dtype=np.int32)
         # the turn's thinking: its tokens before the last </think>, after which the parser reads the answer; all of

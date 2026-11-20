@@ -4,24 +4,31 @@ import json
 import types
 
 import pytest
+from omegaconf import OmegaConf
 
 from pear.agent_loop.agent_loop import PearAgentLoop
 from pear.agent_loop.episode import EndReason, Episode
+from pear.monitor.behavior import ONE_ARM_SCHEMA
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.sim.env import EpisodeLost
 from verl.experimental.agent_loop.tool_agent_loop import ToolAgentLoop
 
 ENV_CLASS = "tests.StackingEnv"  # the env class of the trajectory's tool, which its row selects
 RESPONSE_LENGTH = 256_000  # the run's response tokens, the trajectory's budget (its tool sets none)
-# what verl passes with every row: its prompt group's uid and the training step
-ROW = {"uid": "the row's prompt group", "global_steps": 3}
+# what verl passes with every row: its prompt group's uid, the training step and the session within the group,
+# with PearAgentLoopManager's mark of a validation's dispatch
+ROW = {"uid": "the row's prompt group", "global_steps": 3, "session_id": 0, "validation": False}
+# the run's config as the loop reads it: no trajectory dump
+CONFIG = OmegaConf.create({"run_dir": "/nowhere", "trajectory_dump": {"group_fraction": 0.0}})
 
 
 class RecordingTool:
     """The environment tool as PearAgentLoop.run sees it: records the episodes it closes, next to the runs that played
     them."""
 
-    env_class = types.SimpleNamespace(task_name=lambda env_args: env_args["task"])
+    env_class = types.SimpleNamespace(
+        task_name=lambda env_args: env_args["task"], SCHEMA=ONE_ARM_SCHEMA, OUTCOMES=("reached", "done")
+    )
     config = {}  # the tool config's entries: no response_budget
 
     def __init__(self) -> None:
@@ -49,8 +56,11 @@ class RestartHarness:
         monkeypatch.setattr(ToolAgentLoop, "run", base_run)
         # the progress tracker is a Ray actor: a report from here would start a Ray cluster in the test's process
         self.records = []  # what the loop reported of its ended episodes
-        monkeypatch.setattr(ProgressTracker, "report_trajectory", staticmethod(self.records.append))
+        monkeypatch.setattr(
+            ProgressTracker, "report_trajectory", staticmethod(lambda run_dir, record: self.records.append(record))
+        )
         self.loop = object.__new__(PearAgentLoop)
+        self.loop.config = CONFIG
         self.loop.response_length = RESPONSE_LENGTH
         self.loop.tools = {ENV_CLASS: RecordingTool()}
 

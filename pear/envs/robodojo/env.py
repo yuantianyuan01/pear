@@ -35,6 +35,7 @@ class RoboDojoEnv(StatefulEnv):
     START_TIMEOUT_S = 1800.0
     # the family's conversation (EnvironmentTool)
     SCHEMA = MotionController.SCHEMA
+    OUTCOMES = MotionController.OUTCOMES
     CAMERAS = tuple(CAMERA_NAME_BY_KEY.values())
     ENVIRONMENT_PROMPT = Path(__file__).with_name("environment_prompt.md").read_text().strip()
     LOG_KEYS = ("env_end_reason",)

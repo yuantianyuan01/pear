@@ -37,7 +37,10 @@ from pear.utils.file_utils import write_text_atomically
 #                     error, else null}
 #   stats             null unless the tracker is running; else ProgressTracker.stats, the window of the step under way
 #                     (started, first_step, step, turns, finished, success, accept, judged, accept_groups, zero, one,
-#                     avg_at_n, end_reason, tasks), with the driver log's available_groups and inflight_groups
+#                     avg_at_n, end_reason, tasks, behavior: the rollout/grounding/* and rollout/move/* metrics of the
+#                     window so far, each episode's turns and actions counted whole in the window where it ended, so
+#                     behind a per-policy-version analysis and its failures most: pear/monitor/behavior.py), with the
+#                     driver log's available_groups and inflight_groups
 #   engines           the replicas' line; engine_metrics: their numbers (ReplicaSnapshot)
 #   trainer           the driver log's: {"phase": the trainer's phase, "since": its start, "step": the step whose
 #                     phases timeline.current holds (the launch's first step + the steps begun - 1, each begun by its

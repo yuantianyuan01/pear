@@ -17,6 +17,9 @@ class MotionController:
 
     # what an action sets: the tool point's pose in the base frame, z from the table, and the finger gap (cm, radians)
     SCHEMA: dict[str, tuple[str, ...]] = {"arm": ("x", "y", "z", "roll", "pitch", "yaw"), "gripper": ("width",)}
+    # how an action ends (move): its targets reached, the arm or the gripper stopped short, the episode's end in it, or
+    # the readings no longer finite in it
+    OUTCOMES: tuple[str, ...] = ("reached", "stopped", "done", "diverged")
     # the decimals of each value the model reads
     DECIMAL_N_BY_QUANTITY = {"x": 1, "y": 1, "z": 1, "roll": 2, "pitch": 2, "yaw": 2, "width": 1}
     # the gripper frame's axes in base_link's (columns): z where the gripper points, y across the fingers

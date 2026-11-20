@@ -22,6 +22,8 @@ class MotionController:
         "left_gripper": ("width",),
         "right_gripper": ("width",),
     }
+    # how an action ends (move): every arm's goal and gripper reached, an arm stopped short, or the episode's end in it
+    OUTCOMES: tuple[str, ...] = ("reached", "stopped", "done")
     ARMS = ("left", "right")  # RoboDojo's target robots, in the order of its robot list
     # the decimals of each value the model reads
     DECIMAL_N_BY_QUANTITY = {"x": 1, "y": 1, "z": 1, "roll": 2, "pitch": 2, "yaw": 2, "width": 1}

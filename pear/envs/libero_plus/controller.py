@@ -16,6 +16,9 @@ class MotionController:
 
     # what an action sets, per part: the tool point's pose in the robot's base frame and the fingers' gap (cm, radians)
     SCHEMA: dict[str, tuple[str, ...]] = {"arm": ("x", "y", "z", "roll", "pitch", "yaw"), "gripper": ("width",)}
+    # how an action ends (move): its targets reached at rest, the robot stopped short of them, the task's end, the
+    # episode's native steps spent, or the action's own cap of them
+    OUTCOMES: tuple[str, ...] = ("reached", "stopped", "done", "budget", "timeout")
     # the decimals of each value the model reads
     DECIMAL_N_BY_QUANTITY = {"x": 1, "y": 1, "z": 1, "roll": 2, "pitch": 2, "yaw": 2, "width": 1}
     POS_DELTA_M = 0.05  # the OSC's position change at offset 1.0 (robosuite's osc_pose output_max)

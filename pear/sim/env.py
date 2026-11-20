@@ -27,6 +27,8 @@ class BaseEnv(ABC):
     START_TIMEOUT_S: float
     # the family's conversation (EnvironmentTool)
     SCHEMA: dict[str, tuple[str, ...]]  # the parts and the quantities an action sets
+    # how an action ends, every outcome a result names but None (an action no controller ran): its controller's
+    OUTCOMES: tuple[str, ...]
     CAMERAS: tuple[str, ...]  # the frames' names, in the order of a result's images
     ENVIRONMENT_PROMPT: str  # the facts the protocol leaves out, in the family's words; empty: no ENVIRONMENT section
     LOG_KEYS: tuple[str, ...] = ()  # the keys of its results the call log records besides the protocol's

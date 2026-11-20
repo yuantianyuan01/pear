@@ -3,10 +3,12 @@ import json
 import types
 
 import pytest
+from omegaconf import OmegaConf
 
 from pear.agent_loop.agent_loop import PearAgentLoop
 from pear.agent_loop.dataset import EpisodeDataset
 from pear.agent_loop.episode import EndReason, Episode
+from pear.monitor.behavior import ONE_ARM_SCHEMA
 from pear.monitor.progress_tracker import ProgressTracker
 from verl.experimental.agent_loop.tool_agent_loop import ToolAgentLoop
 
@@ -14,14 +16,19 @@ ARM_ENV, TABLE_ENV = "tests.ArmEnv", "tests.TableEnv"  # two families' env class
 RUN_RESPONSE_LENGTH = 256_000  # the run's response tokens (MAX_RESPONSE)
 ARM_RESPONSE_BUDGET = 160_000  # one family's, below the run's
 SAMPLE_LIMIT = 16  # verl's data.*_max_samples, which would cut an episode file's episodes
-# what verl passes with every row: its prompt group's uid and the training step
-ROW = {"uid": "the row's prompt group", "global_steps": 3}
+# what verl passes with every row: its prompt group's uid, the training step and the session within the group,
+# with PearAgentLoopManager's mark of a validation's dispatch
+ROW = {"uid": "the row's prompt group", "global_steps": 3, "session_id": 0, "validation": False}
+# the run's config as the loop reads it: no trajectory dump
+CONFIG = OmegaConf.create({"run_dir": "/nowhere", "trajectory_dump": {"group_fraction": 0.0}})
 
 
 class FamilyTool:
     """An environment tool as PearAgentLoop.run sees it: records the episodes it closes."""
 
-    env_class = types.SimpleNamespace(task_name=lambda env_args: env_args["task"])
+    env_class = types.SimpleNamespace(
+        task_name=lambda env_args: env_args["task"], SCHEMA=ONE_ARM_SCHEMA, OUTCOMES=("reached", "done")
+    )
 
     def __init__(self, config: dict | None = None) -> None:
         self.config = config or {}  # the tool config's entries, as EnvironmentTool keeps them
@@ -41,8 +48,9 @@ def test_a_trajectory_plays_its_episode_in_the_tool_its_row_selects(monkeypatch)
 
     monkeypatch.setattr(ToolAgentLoop, "run", base_run)
     # the progress tracker is a Ray actor: a report from here would start a Ray cluster in the test's process
-    monkeypatch.setattr(ProgressTracker, "report_trajectory", staticmethod(lambda record: None))
+    monkeypatch.setattr(ProgressTracker, "report_trajectory", staticmethod(lambda run_dir, record: None))
     loop = object.__new__(PearAgentLoop)
+    loop.config = CONFIG
     loop.response_length = RUN_RESPONSE_LENGTH
     arm_tool, table_tool = FamilyTool(), FamilyTool()
     loop.tools = {ARM_ENV: arm_tool, TABLE_ENV: table_tool}
@@ -84,8 +92,9 @@ def test_a_trajectory_takes_its_tool_s_response_budget_and_the_run_s_otherwise(m
         return types.SimpleNamespace(reward_score=None, extra_fields={})
 
     monkeypatch.setattr(ToolAgentLoop, "run", base_run)
-    monkeypatch.setattr(ProgressTracker, "report_trajectory", staticmethod(lambda record: None))
+    monkeypatch.setattr(ProgressTracker, "report_trajectory", staticmethod(lambda run_dir, record: None))
     loop = object.__new__(PearAgentLoop)
+    loop.config = CONFIG
     loop.response_length = RUN_RESPONSE_LENGTH
     # the tool config's value is the env var's string (oc.env), and null where the family sets none
     loop.tools = {

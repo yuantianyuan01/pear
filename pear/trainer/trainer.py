@@ -320,8 +320,9 @@ class PearTrainerMixin(SessionCapMixin):
         self, batch: KVBatchMeta, metrics: dict, timing_raw: dict, global_steps: int, epoch: int
     ) -> None:
         """verl's metrics of the step with PEAR's: the rollout of the episodes that ended since the previous step was
-        logged, as the progress panel counts them (rollout/*, pear.monitor.rollout_window.window_stats), the generation
-        per assistant turn of the batch's trajectories (turn_token_metrics) and the run's nodes (training/nnodes)."""
+        logged, as the progress panel counts them, with their grounding and movement (rollout/*,
+        pear.monitor.rollout_window.window_stats), the generation per assistant turn of the batch's trajectories
+        (turn_token_metrics) and the run's nodes (training/nnodes)."""
         super()._compute_metrics(batch, metrics, timing_raw, global_steps, epoch)
 
         # the step's window ends here: an episode that ends from now on is the next step's
@@ -341,6 +342,10 @@ class PearTrainerMixin(SessionCapMixin):
         # every reason an episode ends by, at 0 when none of the step's episodes ended by it
         for reason, count in {**{reason.value: 0 for reason in EndReason}, **stats["end_reason"]}.items():
             metrics[f"rollout/end_reason/{reason}"] = count
+        # the grounding in the turns' thinking and the actions' movement (rollout/grounding/*, rollout/move/*), each
+        # left out when the window has no turn or action it reads; an episode's turns and actions count whole in the
+        # step where it ended, so behind a per-policy-version analysis, its failures most (pear.monitor.behavior)
+        metrics.update(stats["behavior"])
 
         # the batch's trajectories, without its padding rows (verl's copies of one of them)
         keys = [key for key, tag in zip(batch.keys, batch.tags, strict=True) if not tag.get("is_padding", False)]

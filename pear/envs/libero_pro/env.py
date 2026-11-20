@@ -66,6 +66,7 @@ class LiberoProEnv(StatelessEnv):
     START_TIMEOUT_S = 600.0  # importing LIBERO/mujoco in the simulator process from a cold file cache
     # the family's conversation (EnvironmentTool)
     SCHEMA = MotionController.SCHEMA
+    OUTCOMES = MotionController.OUTCOMES
     CAMERAS = ("agentview", "wrist")  # the frames of an observation, in this order
     ENVIRONMENT_PROMPT = Path(__file__).with_name("environment_prompt.md").read_text().strip()
     # beyond this the simulator process is hung, even in a replay of the longest episode (520 steps)

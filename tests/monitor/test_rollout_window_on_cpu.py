@@ -9,7 +9,8 @@ ROLLOUT_N = 2  # the episodes of a prompt group
 
 
 def ended(uid: str, success: bool, end_reason: str = "env", task: str = "task_1") -> dict:
-    """An episode's record as PearAgentLoop.run reports it: its EPISODE_END record."""
+    """An episode's record as PearAgentLoop.run reports it: its EPISODE_END record, its turns and actions none
+    (test_behavior_on_cpu.py has their metrics)."""
     return {
         "env": {"task_id": 1},
         "task": task,
@@ -23,6 +24,9 @@ def ended(uid: str, success: bool, end_reason: str = "env", task: str = "task_1"
         "step": 4,
         "validation": False,
         "ended_at": "2026-11-19T21:27:04.049000+08:00",
+        "turn_coords": [],
+        "moves": [],
+        "outcomes": [],
     }
 
 
@@ -184,6 +188,7 @@ def by_definition(records: list[dict], window_start: int, rollout_n: int, prior_
         "avg_at_n": sum(sum(group) / rollout_n for group in judged) / len(judged) if judged else None,
         "end_reason": dict(collections.Counter(record["end_reason"] for record in window)),
         "tasks": tasks,
+        "behavior": {},  # of episodes without a turn
     }
 
 

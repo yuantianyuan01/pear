@@ -3,9 +3,11 @@ import json
 import types
 
 import pytest
+from omegaconf import OmegaConf
 
 from pear.agent_loop.agent_loop import PearAgentLoop
 from pear.agent_loop.episode import EndReason, Episode
+from pear.monitor.behavior import ONE_ARM_SCHEMA
 from pear.monitor.progress_tracker import ProgressTracker
 from verl.experimental.agent_loop.agent_loop import AgentLoopOutput
 from verl.experimental.agent_loop.tool_agent_loop import AgentState
@@ -15,14 +17,19 @@ ENV_CLASS = "tests.StackingEnv"  # the env class of the row's tool: the name of 
 RESPONSE_LENGTH = 256_000  # the run's response tokens
 INSTRUCTION = "stack the bowls"  # the episode's task, in the system prompt
 OBSERVATION = "the first frames"  # the initial observation, the first user turn
-# what verl passes with every row: its prompt group's uid and the training step
-ROW = {"uid": "the row's prompt group", "global_steps": 3}
+# what verl passes with every row: its prompt group's uid, the training step and the session within the group,
+# with PearAgentLoopManager's mark of a validation's dispatch
+ROW = {"uid": "the row's prompt group", "global_steps": 3, "session_id": 0, "validation": False}
+# the run's config as the loop reads it: no trajectory dump
+CONFIG = OmegaConf.create({"run_dir": "/nowhere", "trajectory_dump": {"group_fraction": 0.0}})
 
 
 class OpeningTool:
     """The environment tool as an episode's first prompt sees it, its schema named by its env class as EnvironmentTool's."""
 
-    env_class = types.SimpleNamespace(task_name=lambda env_args: env_args["task"])
+    env_class = types.SimpleNamespace(
+        task_name=lambda env_args: env_args["task"], SCHEMA=ONE_ARM_SCHEMA, OUTCOMES=("reached", "done")
+    )
     config = {}  # the tool config's entries: no response_budget
     tool_schema = OpenAIFunctionToolSchema(
         type="function",
@@ -37,7 +44,7 @@ class OpeningTool:
         self.closed: list[Episode] = []
 
     async def open(self, episode: Episode) -> tuple[list[dict], dict]:
-        return [{"type": "text", "text": OBSERVATION}], {"instruction": INSTRUCTION}
+        return [{"type": "text", "text": OBSERVATION}], {"instruction": INSTRUCTION, "state": None}
 
     def system_prompt(self, result: dict) -> str:
         return f"Your task: {result['instruction']}"
@@ -79,11 +86,12 @@ class PromptHarness:
 
     def __init__(self, monkeypatch, template: ChatTemplate) -> None:
         # the progress tracker is a Ray actor: a report from here would start a Ray cluster in the test's process
-        monkeypatch.setattr(ProgressTracker, "report_trajectory", staticmethod(lambda record: None))
+        monkeypatch.setattr(ProgressTracker, "report_trajectory", staticmethod(lambda run_dir, record: None))
         self.template = template
         self.prompts: list[str] = []  # the prompt of each generation
 
         self.loop = object.__new__(PearAgentLoop)
+        self.loop.config = CONFIG
         self.loop.tools = {ENV_CLASS: OpeningTool()}
         # as verl's constructor leaves them, the schemas of the run's tools: PEAR's loop renders none of them
         self.loop.tool_schemas = [OpeningTool.tool_schema.model_dump(exclude_unset=True, exclude_none=True)]

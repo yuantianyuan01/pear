@@ -15,6 +15,7 @@ from pear.agent_loop.agent_loop import PearAgentLoop
 from pear.agent_loop.episode import Episode
 from pear.agent_loop.protocol import InvalidAction
 from pear.agent_loop.tool_parser import NoToolCall
+from pear.monitor.behavior import ONE_ARM_SCHEMA, move
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.utils.system_utils import host_pid
 from verl.experimental.agent_loop.tool_agent_loop import AgentState, ToolAgentLoop
@@ -56,7 +57,9 @@ class ReachingTool:
     """An environment tool whose episode the model's first action moves and whose second ends it: done, with the
     reward when ``succeeds``; an ``invalid`` second action is no action of its schema."""
 
-    env_class = types.SimpleNamespace(task_name=lambda env_args: f"task {env_args['task_id']}")
+    env_class = types.SimpleNamespace(
+        task_name=lambda env_args: f"task {env_args['task_id']}", SCHEMA=ONE_ARM_SCHEMA, OUTCOMES=("reached", "done")
+    )
     config = {}  # the tool config's entries: no response_budget
     tool_schema = None  # what the answer parser is given, unread by ScriptedParser
 
@@ -337,6 +340,40 @@ def test_a_trajectory_carries_the_generated_and_the_thinking_tokens_of_each_turn
         "generated": [len(tokens(TEXTS[0])), len(texts[1])],
         "thinking": [len("The bowl is below."), len(texts[1])],
     }
+
+
+def test_a_training_episode_reports_the_coordinates_in_its_turns_thinking_and_the_actions_carried_out(
+    monkeypatch, tmp_path
+):
+    # the first turn's thinking places two things, its answer one more; the second turn's json block is no action
+    texts = [
+        "The bowl at (120, 45), the plate at ( 300,99 ).</think>Go to (10, 20):\n```json\n"
+        + json.dumps(REACH)
+        + "\n```"
+    ]
+    harness = DumpHarness(monkeypatch, tmp_path, 0.0, ReachingTool(invalid=True), texts + TEXTS[1:])
+
+    harness.run()
+
+    [record] = harness.reports
+    assert record["turn_coords"] == [2, 0]
+    assert record["moves"] == [move(REACH, 2, "reached")]  # the action that was none carried out nothing
+    assert record["outcomes"] == ["reached", "done"]  # its env class's, which its controller names
+
+
+class TwoArmTool(ReachingTool):
+    """The tool of a family whose actions are none of one arm's."""
+
+    env_class = types.SimpleNamespace(task_name=ReachingTool.env_class.task_name, SCHEMA={"left_arm": ("x",)})
+
+
+def test_a_family_of_another_schema_than_one_arm_s_reports_no_action_for_the_move_metrics(monkeypatch, tmp_path):
+    harness = DumpHarness(monkeypatch, tmp_path, 0.0, TwoArmTool(), TEXTS)
+
+    harness.run()
+
+    [record] = harness.reports
+    assert (record["turn_coords"], record["moves"], record["outcomes"]) == ([0, 0], [], [])
 
 
 class Vocabulary:
