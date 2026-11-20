@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import collections
 import re
-import subprocess
 import time
 import urllib.request
 from dataclasses import dataclass
 from typing import ClassVar
 
+import psutil
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
@@ -100,8 +100,8 @@ class ReplicaMetrics:
     PROBE_TIMEOUT_S = 2.0  # per /metrics request: a replica that misses it is down for this refresh
     PROBE_BYTES = 4096  # of a listener's answer while discovering: enough to see a vllm: counter
     DISCOVERY_TIMEOUT_S = 15.0  # per round; a loaded node that misses it is retried on the next one
-    # the vLLM server actors' process name as `ss -p` prints it: the kernel's comm field, the first 15 characters of the
-    # title Ray gives an actor's process, ray::<its class name> (pear/rollout/server.py)
+    # the vLLM server actors' process name as the kernel keeps it (its comm field, which psutil reads): the first 15
+    # characters of the title Ray gives an actor's process, ray::<its class name> (pear/rollout/server.py)
     SERVER_ACTOR = "ray::PearVLLMSe"
 
     def __init__(self) -> None:
@@ -162,10 +162,19 @@ class ReplicaMetrics:
         """Runs on a node: ``ip:port`` of every vLLM server actor listener that answers /metrics with vLLM counters."""
         listener_addresses = set()
 
-        for line in subprocess.run(["ss", "-ltnpH"], capture_output=True, text=True).stdout.splitlines():
-            match = re.search(r"\s(\d+\.\d+\.\d+\.\d+):(\d+)\s", line)
-            if ReplicaMetrics.SERVER_ACTOR in line and match and not match.group(1).startswith(("0.0.0.0", "127.")):
-                address = f"{match.group(1)}:{match.group(2)}"
+        # the listeners and their processes through psutil: a machine's image need not have ss
+        for connection in psutil.net_connections(kind="tcp4"):
+            if connection.status != psutil.CONN_LISTEN or connection.pid is None:
+                continue
+            ip, port = connection.laddr
+            if ip.startswith(("0.0.0.0", "127.")):
+                continue
+            try:
+                name = psutil.Process(connection.pid).name()
+            except psutil.NoSuchProcess:  # ended since the listing
+                continue
+            if name.startswith(ReplicaMetrics.SERVER_ACTOR):  # psutil completes the comm from the command line
+                address = f"{ip}:{port}"
                 if b"vllm:" in (ReplicaMetrics._get(address, ReplicaMetrics.PROBE_BYTES) or b""):
                     listener_addresses.add(address)
 
