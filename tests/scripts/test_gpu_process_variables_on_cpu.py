@@ -18,6 +18,8 @@ LMCACHE_USAGE_REPORT_CODE = (
 )
 # the Hub library's own answers: whether it is offline, its directory, the login it would send
 HUB_CODE = "from huggingface_hub import constants as c; print(c.HF_HUB_OFFLINE, c.HF_HOME, c.HF_TOKEN_PATH)"
+# Ray's own answer: whether a driver folds the equal lines of the cluster's processes into one
+RAY_DEDUP_CODE = "from ray._private import ray_constants; print(ray_constants.RAY_DEDUP_LOGS)"
 # FlashInfer asked for a kernel file that none of its directories holds
 MISSING_KERNEL_CODE = "from flashinfer.jit.cubin_loader import get_artifact; get_artifact('missing.cubin', '0' * 64)"
 
@@ -133,3 +135,10 @@ def test_without_an_environment_the_variables_end_the_caller(gpu_environment):
 
     assert process.returncode != 0
     assert "the Python environment of the processes" in process.stderr
+
+
+def test_a_recipe_s_driver_prints_every_line_of_the_cluster_without_ray_s_dedup(gpu_environment):
+    # Ray's own switch, read in the driver: what reads train.log counts its EPISODE_END lines
+    process = gpu_environment(sys.executable, "-c", RAY_DEDUP_CODE)
+
+    assert (process.returncode, process.stdout.strip()) == (0, "False")

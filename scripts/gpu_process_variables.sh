@@ -48,6 +48,10 @@ export HF_HOME=${HF_HOME:-$WORK_DIR/cache/hf}
 export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
 # a tokenizer encodes on the calling thread, not on a pool of every core in each of the machine's processes
 export TOKENIZERS_PARALLELISM=false
+# a recipe's driver prints every line the cluster's processes log: Ray's dedup would fold equal lines into one
+# ("[repeated Nx across cluster]"), and what reads train.log counts them, each EPISODE_END line an episode
+# (pear/envs/robolab/scores.py)
+export RAY_DEDUP_LOGS=0
 # vLLM's usage report, a post to its statistics server and a file under the home directory, is off; 0 turns it on
 export VLLM_NO_USAGE_STATS=${VLLM_NO_USAGE_STATS:-1}
 # LMCache's usage report, posts to its statistics server and a file under the home directory, is off; true turns it on
