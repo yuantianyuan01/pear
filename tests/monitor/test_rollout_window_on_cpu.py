@@ -3,9 +3,12 @@ import random
 
 import pytest
 
+from pear.envs.libero.env import LiberoEnv
+from pear.monitor.behavior import EnvClassSpec
 from pear.monitor.rollout_window import RolloutWindows, window_stats
 
 ROLLOUT_N = 2  # the episodes of a prompt group
+ENV_CLASSES = [EnvClassSpec.of(LiberoEnv)]  # the run's tool config's
 
 
 def ended(uid: str, success: bool, end_reason: str = "env", task: str = "task_1") -> dict:
@@ -13,6 +16,7 @@ def ended(uid: str, success: bool, end_reason: str = "env", task: str = "task_1"
     (test_behavior_on_cpu.py has their metrics)."""
     return {
         "env": {"task_id": 1},
+        "env_class": "LiberoEnv",
         "task": task,
         "success": success,
         "done": end_reason == "env",
@@ -26,7 +30,6 @@ def ended(uid: str, success: bool, end_reason: str = "env", task: str = "task_1"
         "ended_at": "2026-11-19T21:27:04.049000+08:00",
         "turn_coords": [],
         "moves": [],
-        "outcomes": [],
     }
 
 
@@ -50,7 +53,10 @@ WINDOW_ENDS = [4, 7, 9]  # the records the launch had at each step's log
 def windows() -> list[dict]:
     """The stats of the launch's three steps."""
     starts = [0, *WINDOW_ENDS[:-1]]
-    return [window_stats(EPISODES[:end], start, ROLLOUT_N, {}) for start, end in zip(starts, WINDOW_ENDS, strict=True)]
+    return [
+        window_stats(EPISODES[:end], start, ROLLOUT_N, {}, ENV_CLASSES)
+        for start, end in zip(starts, WINDOW_ENDS, strict=True)
+    ]
 
 
 def test_consecutive_windows_count_every_episode_and_judge_every_complete_group_once():
@@ -81,8 +87,8 @@ def test_a_window_counts_its_own_episodes_end_reasons_and_tasks():
 
 
 def test_a_window_without_an_episode_or_a_complete_group():
-    empty = window_stats(EPISODES[:4], 4, ROLLOUT_N, {})
-    restored_only = window_stats(EPISODES[:4], 3, ROLLOUT_N, {})
+    empty = window_stats(EPISODES[:4], 4, ROLLOUT_N, {}, ENV_CLASSES)
+    restored_only = window_stats(EPISODES[:4], 3, ROLLOUT_N, {}, ENV_CLASSES)
 
     assert (empty["finished"], empty["judged"], empty["avg_at_n"], empty["end_reason"]) == (0, 0, None, {})
     assert (restored_only["finished"], restored_only["success"], restored_only["judged"]) == (1, 1, 0)
@@ -92,7 +98,7 @@ def test_an_episode_past_its_group_s_rollout_n_counts_but_judges_its_group_no_mo
     # a session played again: the group was judged where its rollout_n-th episode ended
     records = [*EPISODES[:3], ended("mixed", True)]
 
-    again = window_stats(records, 3, ROLLOUT_N, {})
+    again = window_stats(records, 3, ROLLOUT_N, {}, ENV_CLASSES)
 
     assert (again["finished"], again["success"], again["judged"]) == (1, 1, 0)
 
@@ -105,8 +111,8 @@ RESUMED = [ended("early", False), ended("late", True), ended("early", False), en
 
 
 def test_a_restored_group_is_judged_once_from_all_of_its_outcomes_where_its_last_session_ends():
-    first = window_stats(RESUMED[:4], 0, RESUMED_N, PRIOR_OUTCOMES)
-    second = window_stats(RESUMED, 4, RESUMED_N, PRIOR_OUTCOMES)
+    first = window_stats(RESUMED[:4], 0, RESUMED_N, PRIOR_OUTCOMES, ENV_CLASSES)
+    second = window_stats(RESUMED, 4, RESUMED_N, PRIOR_OUTCOMES, ENV_CLASSES)
 
     # "early" from its stored success and its two failures: kept; "late" from three successes: all solved
     assert (first["judged"], first["accept_groups"], first["zero"], first["one"]) == (1, 1, 0, 0)
@@ -115,8 +121,8 @@ def test_a_restored_group_is_judged_once_from_all_of_its_outcomes_where_its_last
 
 
 def test_the_stored_sessions_of_restored_groups_count_as_no_episode_of_the_launch():
-    first = window_stats(RESUMED[:4], 0, RESUMED_N, PRIOR_OUTCOMES)
-    second = window_stats(RESUMED, 4, RESUMED_N, PRIOR_OUTCOMES)
+    first = window_stats(RESUMED[:4], 0, RESUMED_N, PRIOR_OUTCOMES, ENV_CLASSES)
+    second = window_stats(RESUMED, 4, RESUMED_N, PRIOR_OUTCOMES, ENV_CLASSES)
 
     assert (first["finished"], first["success"], first["end_reason"]) == (4, 2, {"env": 4})
     assert (second["finished"], second["success"]) == (1, 1)
@@ -124,7 +130,10 @@ def test_the_stored_sessions_of_restored_groups_count_as_no_episode_of_the_launc
 
 
 def test_without_its_stored_outcomes_a_restored_group_is_never_judged():
-    stats = [window_stats(RESUMED[:4], 0, RESUMED_N, {}), window_stats(RESUMED, 4, RESUMED_N, {})]
+    stats = [
+        window_stats(RESUMED[:4], 0, RESUMED_N, {}, ENV_CLASSES),
+        window_stats(RESUMED, 4, RESUMED_N, {}, ENV_CLASSES),
+    ]
 
     assert [window["judged"] for window in stats] == [0, 0]
 
@@ -133,7 +142,7 @@ def test_the_windows_hold_the_open_window_and_the_groups_not_judged_yet_alone_an
     # a long launch: in each window the second episode of each group of the window before and the first of 50 groups,
     # and in the fourth the last session of a group restored with the other stored
     group_n, window_n = 50, 200
-    windows = RolloutWindows(ROLLOUT_N)
+    windows = RolloutWindows(ROLLOUT_N, ENV_CLASSES)
     windows.restore({"restored": [True]})
     launch, held = [], []
     for window in range(window_n):
@@ -149,7 +158,7 @@ def test_the_windows_hold_the_open_window_and_the_groups_not_judged_yet_alone_an
         windows.close()
         held.append(len(windows.window) + sum(len(outcomes) for outcomes in windows.pending.values()))
 
-        assert stats == window_stats(launch, window_start, ROLLOUT_N, {"restored": [True]})
+        assert stats == window_stats(launch, window_start, ROLLOUT_N, {"restored": [True]}, ENV_CLASSES)
         assert stats["judged"] == (group_n if window else 0) + (window == 3)
     # what the windows hold stays a window's groups' first outcomes, whatever the launch's length, beside a uid per
     # group judged
@@ -188,7 +197,8 @@ def by_definition(records: list[dict], window_start: int, rollout_n: int, prior_
         "avg_at_n": sum(sum(group) / rollout_n for group in judged) / len(judged) if judged else None,
         "end_reason": dict(collections.Counter(record["end_reason"] for record in window)),
         "tasks": tasks,
-        "behavior": {},  # of episodes without a turn
+        # of episodes without a turn: the counts of the run's env class alone
+        "behavior": {"rollout/grounding/by_env/LiberoEnv/turns": 0, "rollout/move/by_env/LiberoEnv/actions": 0},
     }
 
 
@@ -210,7 +220,7 @@ def test_windows_closed_one_after_another_count_as_the_definition_over_every_rec
     }
     window_ends = sorted({*draws.sample(range(1, len(records)), min(6, len(records) - 1)), len(records)})
 
-    windows = RolloutWindows(rollout_n)
+    windows = RolloutWindows(rollout_n, ENV_CLASSES)
     windows.restore(prior_outcomes)
     window_start = 0
     for window_end in window_ends:
@@ -220,5 +230,9 @@ def test_windows_closed_one_after_another_count_as_the_definition_over_every_rec
         windows.close()
 
         expected = by_definition(records[:window_end], window_start, rollout_n, prior_outcomes)
-        assert stats == expected == window_stats(records[:window_end], window_start, rollout_n, prior_outcomes)
+        assert (
+            stats
+            == expected
+            == window_stats(records[:window_end], window_start, rollout_n, prior_outcomes, ENV_CLASSES)
+        )
         window_start = window_end

@@ -4,16 +4,47 @@ import array
 import collections
 import math
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
 # What the rollout/grounding/* and rollout/move/* metrics read of an episode, and their sums over a window of episodes
-# (BehaviorWindow, which RolloutWindows keeps). The agent loop records an episode's as it ends (PearAgentLoop.run): the
-# pixel coordinates in each assistant turn's thinking (turn_coords) and each action the environment carried out (move).
-# A backfill from a run's sim logs builds the same: turn_coords(line["text"], "</think>") of each turns_*.jsonl line of
-# the episode in turn order, move(line["action"], line["executed"], line["outcome"]) of each actions_*.jsonl line of it
-# with an action (the opening call has none), and the family's env class's OUTCOMES.
+# (BehaviorWindow, which RolloutWindows keeps). The agent loop records an episode's as it ends (PearAgentLoop.run): its
+# env class's name (env_class), the pixel coordinates in each assistant turn's thinking (turn_coords) and each action the
+# environment carried out, in a family of one arm (move). A backfill from a run's sim logs builds the same:
+# turn_coords(line["text"], "</think>") of each turns_*.jsonl line of the episode in turn order, move(line["action"],
+# line["executed"], line["outcome"]) of each actions_*.jsonl line of it with an action (the opening call has none), and
+# the EnvClassSpec of each env class of the run's tool config.
+#
+# The keys, over a window's episodes (BehaviorWindow.metrics):
+#   rollout/grounding/*                every env class's turns: coord_turn_frac (the share of the turns with a pixel
+#                                      coordinate in their thinking), coord_turn_frac/first_turn, .../later_turns,
+#                                      coords_per_turn, success/coord_turn_frac, failure/coord_turn_frac
+#   rollout/move/*                     every one-arm env class's actions: translation_cm/{mean,median,p90},
+#                                      translation_cm/share_{lt1,1to2,2to5,5to10,ge10}, {rotate,gripper,noop}_frac,
+#                                      native_steps/mean, success/translation_cm/mean, failure/translation_cm/mean, and
+#                                      outcome/<outcome>: the share of all of them by each outcome of the union of their
+#                                      env classes' OUTCOMES (0 for one none of them ended by); in a run of several
+#                                      families each a mix that moves with the families' shares of the actions alone
+#                                      (below): a family's behavior is its by_env keys'
+#   rollout/grounding/by_env/<class>/  the same of each env class of the run's tool config, over its own turns, with
+#                                      turns: their number
+#   rollout/move/by_env/<class>/       the same of each one-arm env class of the run's tool config, over its own actions,
+#                                      outcome/<outcome> by its own OUTCOMES, with actions: their number
+# The env classes come from the run's tool config, whatever ended in the window: a class's counts (turns, actions) are
+# always there, at 0 when none of its turns or actions are in the window, and a ratio is left out without its turns or
+# actions (the first or the later turns, the successes' or the failures'), never at a stand-in value. An action no
+# controller ran (outcome None: the episode's native steps were spent before it) counts in every move ratio but has no
+# outcome key.
+#
+# In a run of several families the keys over every env class are mixes of the families' turns and actions, weighted by
+# each family's share of them in the window, and so move when that share moves while no family's behavior does: a family
+# whose controller can never end an action by an outcome (budget, say) dilutes that outcome's share; a family whose
+# actions are waits of its clock adds 0 cm noops to the translations and noop_frac; a family that does not think adds
+# turns without coordinates. A family's behavior is read from its by_env keys. In a run of one family the keys over
+# every env class are its own, the same as before the by_env keys.
 #
 # A window counts whole episodes: every turn and action of an episode in the window where the episode ends, whatever
 # the policy version that generated it (the trainer's rollout/* windows, the episodes that ended since the step before).
@@ -22,9 +53,16 @@ import numpy as np
 
 # a pixel coordinate as the model writes one in its thinking, "(123, 45)": two or three digits each
 PIXEL_COORDS = re.compile(r"\(\s*\d{2,3}\s*,\s*\d{2,3}\s*\)")
-# the action schema of a family of one arm, whose quantities the move metrics read; a family of another schema (two
-# arms, say) has no move metrics
-ONE_ARM_SCHEMA = {"arm": ("x", "y", "z", "roll", "pitch", "yaw"), "gripper": ("width",)}
+TWO_ARM_PARTS = ("left_arm", "right_arm")  # the arms of a two-arm family's action, whose actions have no move metrics
+# the parts of a one-arm family's action that move reads, and their quantities: those of its arm and its gripper
+ONE_ARM_PARTS = {"arm": ("x", "y", "z", "roll", "pitch", "yaw"), "gripper": ("width",)}
+
+
+def is_one_arm(schema: dict[str, tuple[str, ...]]) -> bool:
+    """Whether a family's action ``schema`` is of one arm, whose actions the move metrics read: an "arm" part and no
+    left or right arm. Its arm and gripper must then be ONE_ARM_PARTS's (EnvClassSpec.of checks them); other parts, such
+    as a clock's wait, may be there too."""
+    return "arm" in schema and not any(part in schema for part in TWO_ARM_PARTS)
 
 
 def turn_coords(text: str, think_end: str | None) -> int:
@@ -42,26 +80,56 @@ def move(action: dict[str, dict[str, float]], executed: int, outcome: str | None
     """An action of a one-arm family that the environment carried out, as the move metrics read it: the arm's
     translation in cm (the length of its x, y, z change, by math.hypot: a huge change, which the protocol lets through
     and the controller clips, raises no overflow), whether it turns the tool (a roll, pitch or yaw change),
-    whether it moves the gripper (a width change), whether it changes nothing, the native steps it executed and how the
+    whether it moves the gripper (a width change), whether it changes neither the arm nor the gripper (its other parts,
+    a clock's wait say, aside: an action that only waits changes nothing), the native steps it executed and how the
     controller says it ended (None: the episode's native steps were spent before it, no controller ran)."""
-    arm = action["arm"]
+    arm, width = action["arm"], action["gripper"]["width"]
 
     return {
         "translation_cm": math.hypot(arm["x"], arm["y"], arm["z"]),
         "rotate": any(arm[name] != 0 for name in ("roll", "pitch", "yaw")),
-        "gripper": action["gripper"]["width"] != 0,
-        "noop": all(value == 0 for quantities in action.values() for value in quantities.values()),
+        "gripper": width != 0,
+        "noop": all(value == 0 for value in arm.values()) and width == 0,
         "executed": executed,
         "outcome": outcome,
     }
 
 
+@dataclass(frozen=True)
+class EnvClassSpec:
+    """What the behavior metrics know of one env class of a run's tool config: its name (its episodes' env_class, its
+    by_env keys'), whether its actions are of one arm (is_one_arm) and the outcomes its controller names (OUTCOMES)."""
+
+    name: str
+    one_arm: bool
+    outcomes: tuple[str, ...]
+
+    @classmethod
+    def of(cls, env_class: type) -> EnvClassSpec:
+        """The spec of ``env_class``; raises, naming the class and the part, for a one-arm class whose SCHEMA's arm or
+        gripper is not ONE_ARM_PARTS's: here, as the launch begins, not in every episode's end, where move would fail."""
+        schema, one_arm = env_class.SCHEMA, is_one_arm(env_class.SCHEMA)
+        for part, quantities in ONE_ARM_PARTS.items() if one_arm else ():
+            if part not in schema:
+                raise ValueError(
+                    f"{env_class.__name__}'s SCHEMA is of one arm (an arm part, no left or right one) without the "
+                    f"part {part!r}, whose {', '.join(quantities)} the move metrics read"
+                )
+            if set(schema[part]) != set(quantities):
+                raise ValueError(
+                    f"{env_class.__name__}'s SCHEMA is of one arm with the part {part!r} of {', '.join(schema[part])}, "
+                    f"not of the {', '.join(quantities)} the move metrics read"
+                )
+
+        return cls(env_class.__name__, one_arm, tuple(env_class.OUTCOMES))
+
+
 class BehaviorWindow:
-    """The grounding and the movement of a window's episodes, summed as each ends from its record's ``success``,
-    ``turn_coords``, ``moves`` and ``outcomes`` (every outcome its family's controller names: its env class's OUTCOMES,
-    none for a family without move metrics): counts, and the translations of the actions (for their median and p90),
-    whatever the episodes' length; an episode's class is "success" (the environment's) or "failure" (every other
-    end)."""
+    """The grounding and the movement of a window's episodes of a run's ``env_classes``, summed per env class as each
+    ends from its record's ``env_class``, ``success``, ``turn_coords`` and ``moves``: counts, and the translations of
+    the actions (for their median and p90), whatever the episodes' length; an episode's class is "success" (the
+    environment's) or "failure" (every other end). An episode of no env class of the run, actions of a two-arm one or an
+    outcome its env class does not name raise, the window as it was."""
 
     CLASSES = ("success", "failure")
     # the shares of the actions' translations, by their bins in cm: [low, high)
@@ -73,71 +141,127 @@ class BehaviorWindow:
         "ge10": (10.0, math.inf),
     }
 
-    def __init__(self) -> None:
-        # the turns and those with a pixel coordinate in their thinking, by (class, the episode's first turn or not)
-        self.turn_n: collections.Counter[tuple[str, bool]] = collections.Counter()
-        self.coord_turn_n: collections.Counter[tuple[str, bool]] = collections.Counter()
-        self.coord_n = 0  # the pixel coordinates of every turn
-        self.translations = {cls: array.array("d") for cls in self.CLASSES}  # the actions' translations (cm), by class
-        self.move_n: collections.Counter[str] = collections.Counter()  # the actions that rotate, grip, change nothing
-        self.executed_n = 0  # the native steps the actions executed
-        self.outcome_n: collections.Counter[str | None] = collections.Counter()  # the actions by their outcome
-        self.outcomes: set[str] = set()  # the outcomes the window's families name, each a metric even at 0
+    def __init__(self, env_classes: Sequence[EnvClassSpec]) -> None:
+        self.env_classes = {spec.name: spec for spec in env_classes}
+        if len(self.env_classes) != len(env_classes):  # their by_env keys would mix them
+            raise ValueError(f"the run's env classes share names: {sorted(spec.name for spec in env_classes)}")
+
+        # by env class: the turns and those with a pixel coordinate in their thinking, by (env class, class, the
+        # episode's first turn or not), and the pixel coordinates of its turns
+        self.turn_n: collections.Counter[tuple[str, str, bool]] = collections.Counter()
+        self.coord_turn_n: collections.Counter[tuple[str, str, bool]] = collections.Counter()
+        self.coord_n: collections.Counter[str] = collections.Counter()
+        # by one-arm env class: the actions' translations (cm) by class, the actions that rotate, grip, change nothing
+        # (by (env class, which)), the native steps they executed and the actions by (env class, outcome)
+        self.translations = {
+            (name, cls): array.array("d")
+            for name, spec in self.env_classes.items()
+            if spec.one_arm
+            for cls in self.CLASSES
+        }
+        self.move_n: collections.Counter[tuple[str, str]] = collections.Counter()
+        self.executed_n: collections.Counter[str] = collections.Counter()
+        self.outcome_n: collections.Counter[tuple[str, str | None]] = collections.Counter()
 
     def add(self, record: dict[str, Any]) -> None:
         """An episode that ended in the window."""
+        name = record["env_class"]
+        if name not in self.env_classes:
+            raise ValueError(f"an episode of {name}, which is none of the run's env classes {sorted(self.env_classes)}")
+        spec, moves = self.env_classes[name], record["moves"]
+        if moves and not spec.one_arm:
+            raise ValueError(f"an episode of {name} has move records: its actions are not of one arm")
+        unnamed = {action["outcome"] for action in moves} - {None, *spec.outcomes}
+        if unnamed:
+            raise ValueError(f"an action of {name} ended by {sorted(unnamed)}, none of its OUTCOMES {spec.outcomes}")
+
         cls = "success" if record["success"] else "failure"
         for index, coords in enumerate(record["turn_coords"]):
-            self.turn_n[cls, index == 0] += 1
-            self.coord_turn_n[cls, index == 0] += coords > 0
-            self.coord_n += coords
-        for action in record["moves"]:
-            self.translations[cls].append(action["translation_cm"])
-            self.move_n.update(name for name in ("rotate", "gripper", "noop") if action[name])
-            self.executed_n += action["executed"]
-            self.outcome_n[action["outcome"]] += 1
-        self.outcomes.update(record["outcomes"])
+            self.turn_n[name, cls, index == 0] += 1
+            self.coord_turn_n[name, cls, index == 0] += coords > 0
+            self.coord_n[name] += coords
+        for action in moves:
+            self.translations[name, cls].append(action["translation_cm"])
+            self.move_n.update((name, which) for which in ("rotate", "gripper", "noop") if action[which])
+            self.executed_n[name] += action["executed"]
+            self.outcome_n[name, action["outcome"]] += 1
 
     def metrics(self) -> dict[str, float]:
-        """The window's rollout/grounding/* and rollout/move/* metrics under their logged keys; a key whose turns or
-        actions the window has none of is left out."""
+        """The window's rollout/grounding/* and rollout/move/* metrics under their logged keys: those over every env
+        class (one-arm ones for the moves), then each env class's (by_env)."""
+        names = list(self.env_classes)
+        one_arm_names = [name for name in names if self.env_classes[name].one_arm]
+        # in a run of several one-arm env classes, the outcomes of each over all of their actions
+        outcomes = {outcome for name in one_arm_names for outcome in self.env_classes[name].outcomes}
+
+        metrics = {
+            **self._grounding("rollout/grounding/", names),
+            **self._move("rollout/move/", one_arm_names, outcomes),
+        }
+        for name in names:
+            prefix = f"rollout/grounding/by_env/{name}/"
+            metrics[f"{prefix}turns"] = sum(
+                self.turn_n[name, cls, first] for cls in self.CLASSES for first in (True, False)
+            )
+            metrics.update(self._grounding(prefix, [name]))
+        for name in one_arm_names:
+            prefix = f"rollout/move/by_env/{name}/"
+            metrics[f"{prefix}actions"] = sum(len(self.translations[name, cls]) for cls in self.CLASSES)
+            metrics.update(self._move(prefix, [name], set(self.env_classes[name].outcomes)))
+
+        return metrics
+
+    def _grounding(self, prefix: str, names: list[str]) -> dict[str, float]:
+        """The grounding ratios of the turns of the env classes ``names``, each left out without its turns."""
+        metrics = {}
+        keys = [(name, cls, first) for name in names for cls in self.CLASSES for first in (True, False)]
+
+        turn_n = sum(self.turn_n[key] for key in keys)
+        if turn_n:
+            metrics[f"{prefix}coord_turn_frac"] = sum(self.coord_turn_n[key] for key in keys) / turn_n
+            metrics[f"{prefix}coords_per_turn"] = sum(self.coord_n[name] for name in names) / turn_n
+        for first, position in ((True, "first_turn"), (False, "later_turns")):
+            position_keys = [key for key in keys if key[2] == first]
+            position_n = sum(self.turn_n[key] for key in position_keys)
+            if position_n:
+                metrics[f"{prefix}coord_turn_frac/{position}"] = (
+                    sum(self.coord_turn_n[key] for key in position_keys) / position_n
+                )
+        for cls in self.CLASSES:
+            class_keys = [key for key in keys if key[1] == cls]
+            class_n = sum(self.turn_n[key] for key in class_keys)
+            if class_n:
+                metrics[f"{prefix}{cls}/coord_turn_frac"] = sum(self.coord_turn_n[key] for key in class_keys) / class_n
+
+        return metrics
+
+    def _move(self, prefix: str, names: list[str], outcomes: set[str]) -> dict[str, float]:
+        """The move ratios of the actions of the one-arm env classes ``names``, with the share of each of ``outcomes``,
+        all left out without an action; the successes' and the failures' mean translations each without its own."""
         metrics = {}
 
-        turn_n = sum(self.turn_n.values())
-        if turn_n:
-            metrics["rollout/grounding/coord_turn_frac"] = sum(self.coord_turn_n.values()) / turn_n
-            metrics["rollout/grounding/coords_per_turn"] = self.coord_n / turn_n
-        for first, name in ((True, "first_turn"), (False, "later_turns")):
-            position_n = sum(self.turn_n[cls, first] for cls in self.CLASSES)
-            if position_n:
-                metrics[f"rollout/grounding/coord_turn_frac/{name}"] = (
-                    sum(self.coord_turn_n[cls, first] for cls in self.CLASSES) / position_n
-                )
-        for cls in self.CLASSES:
-            class_n = self.turn_n[cls, True] + self.turn_n[cls, False]
-            if class_n:
-                metrics[f"rollout/grounding/{cls}/coord_turn_frac"] = (
-                    self.coord_turn_n[cls, True] + self.coord_turn_n[cls, False]
-                ) / class_n
-
-        translations = np.concatenate([np.array(self.translations[cls], dtype=np.float64) for cls in self.CLASSES])
+        by_class = {
+            cls: np.array([value for name in names for value in self.translations[name, cls]], dtype=np.float64)
+            for cls in self.CLASSES
+        }
+        translations = np.concatenate([by_class[cls] for cls in self.CLASSES])
         if translations.size:
-            metrics["rollout/move/translation_cm/mean"] = float(translations.mean())
-            metrics["rollout/move/translation_cm/median"] = float(np.median(translations))
-            metrics["rollout/move/translation_cm/p90"] = float(np.percentile(translations, 90))
-            for name, (low, high) in self.TRANSLATION_BINS_CM.items():
-                metrics[f"rollout/move/translation_cm/share_{name}"] = float(
+            metrics[f"{prefix}translation_cm/mean"] = float(translations.mean())
+            metrics[f"{prefix}translation_cm/median"] = float(np.median(translations))
+            metrics[f"{prefix}translation_cm/p90"] = float(np.percentile(translations, 90))
+            for bin_name, (low, high) in self.TRANSLATION_BINS_CM.items():
+                metrics[f"{prefix}translation_cm/share_{bin_name}"] = float(
                     np.mean((translations >= low) & (translations < high))
                 )
-            for name in ("rotate", "gripper", "noop"):
-                metrics[f"rollout/move/{name}_frac"] = self.move_n[name] / translations.size
-            metrics["rollout/move/native_steps/mean"] = self.executed_n / translations.size
-            # over every action, each outcome its families name (0 for one none of the window's ended by): those no
-            # controller ran (outcome None) have no key of their own
-            for outcome in self.outcomes | {outcome for outcome in self.outcome_n if outcome is not None}:
-                metrics[f"rollout/move/outcome/{outcome}"] = self.outcome_n[outcome] / translations.size
+            for which in ("rotate", "gripper", "noop"):
+                metrics[f"{prefix}{which}_frac"] = sum(self.move_n[name, which] for name in names) / translations.size
+            metrics[f"{prefix}native_steps/mean"] = sum(self.executed_n[name] for name in names) / translations.size
+            for outcome in outcomes:
+                metrics[f"{prefix}outcome/{outcome}"] = (
+                    sum(self.outcome_n[name, outcome] for name in names) / translations.size
+                )
         for cls in self.CLASSES:
-            if self.translations[cls]:
-                metrics[f"rollout/move/{cls}/translation_cm/mean"] = float(np.mean(self.translations[cls]))
+            if by_class[cls].size:
+                metrics[f"{prefix}{cls}/translation_cm/mean"] = float(np.mean(by_class[cls]))
 
         return metrics

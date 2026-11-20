@@ -8,7 +8,7 @@ from omegaconf import OmegaConf
 from pear.agent_loop.agent_loop import PearAgentLoop
 from pear.agent_loop.dataset import EpisodeDataset
 from pear.agent_loop.episode import EndReason, Episode
-from pear.monitor.behavior import ONE_ARM_SCHEMA
+from pear.envs.libero.env import LiberoEnv
 from pear.monitor.progress_tracker import ProgressTracker
 from verl.experimental.agent_loop.tool_agent_loop import ToolAgentLoop
 
@@ -27,7 +27,10 @@ class FamilyTool:
     """An environment tool as PearAgentLoop.run sees it: records the episodes it closes."""
 
     env_class = types.SimpleNamespace(
-        task_name=lambda env_args: env_args["task"], SCHEMA=ONE_ARM_SCHEMA, OUTCOMES=("reached", "done")
+        task_name=lambda env_args: env_args["task"],
+        __name__="FamilyEnv",
+        SCHEMA=LiberoEnv.SCHEMA,
+        OUTCOMES=("reached", "done"),
     )
 
     def __init__(self, config: dict | None = None) -> None:

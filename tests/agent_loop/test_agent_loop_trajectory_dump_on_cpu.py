@@ -15,7 +15,8 @@ from pear.agent_loop.agent_loop import PearAgentLoop
 from pear.agent_loop.episode import Episode
 from pear.agent_loop.protocol import InvalidAction
 from pear.agent_loop.tool_parser import NoToolCall
-from pear.monitor.behavior import ONE_ARM_SCHEMA, move
+from pear.envs.libero.env import LiberoEnv
+from pear.monitor.behavior import move
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.utils.system_utils import host_pid
 from verl.experimental.agent_loop.tool_agent_loop import AgentState, ToolAgentLoop
@@ -58,7 +59,10 @@ class ReachingTool:
     reward when ``succeeds``; an ``invalid`` second action is no action of its schema."""
 
     env_class = types.SimpleNamespace(
-        task_name=lambda env_args: f"task {env_args['task_id']}", SCHEMA=ONE_ARM_SCHEMA, OUTCOMES=("reached", "done")
+        task_name=lambda env_args: f"task {env_args['task_id']}",
+        __name__="ReachingEnv",
+        SCHEMA=LiberoEnv.SCHEMA,
+        OUTCOMES=("reached", "done"),
     )
     config = {}  # the tool config's entries: no response_budget
     tool_schema = None  # what the answer parser is given, unread by ScriptedParser
@@ -109,6 +113,13 @@ class DumpHarness:
             self.reports.append(record)
 
         monkeypatch.setattr(ProgressTracker, "report_trajectory", staticmethod(report))
+        self.faults = []  # the faults the loop reported to the tracker of its launch
+
+        def report_fault(fault_run_dir: str, message: str) -> None:
+            assert fault_run_dir == str(run_dir)
+            self.faults.append(message)
+
+        monkeypatch.setattr(ProgressTracker, "report_fault", staticmethod(report_fault))
         monkeypatch.setattr(ToolAgentLoop, "run", self.base_run)
         monkeypatch.setattr(ToolAgentLoop, "_handle_pending_state", self.build_prompt)
         monkeypatch.setattr(ToolAgentLoop, "_handle_generating_state", self.generate)
@@ -358,13 +369,18 @@ def test_a_training_episode_reports_the_coordinates_in_its_turns_thinking_and_th
     [record] = harness.reports
     assert record["turn_coords"] == [2, 0]
     assert record["moves"] == [move(REACH, 2, "reached")]  # the action that was none carried out nothing
-    assert record["outcomes"] == ["reached", "done"]  # its env class's, which its controller names
+    assert record["env_class"] == "ReachingEnv"  # its tool's env class, by which the metrics split a run's families
 
 
 class TwoArmTool(ReachingTool):
     """The tool of a family whose actions are none of one arm's."""
 
-    env_class = types.SimpleNamespace(task_name=ReachingTool.env_class.task_name, SCHEMA={"left_arm": ("x",)})
+    env_class = types.SimpleNamespace(
+        task_name=ReachingTool.env_class.task_name,
+        __name__="TwoArmEnv",
+        SCHEMA={"left_arm": ("x",), "right_arm": ("x",), "clock": ("time",)},
+        OUTCOMES=("reached",),  # its "done" no move metric reads: no outcome of a two-arm family is checked
+    )
 
 
 def test_a_family_of_another_schema_than_one_arm_s_reports_no_action_for_the_move_metrics(monkeypatch, tmp_path):
@@ -373,7 +389,29 @@ def test_a_family_of_another_schema_than_one_arm_s_reports_no_action_for_the_mov
     harness.run()
 
     [record] = harness.reports
-    assert (record["turn_coords"], record["moves"], record["outcomes"]) == ([0, 0], [], [])
+    assert (record["env_class"], record["turn_coords"], record["moves"]) == ("TwoArmEnv", [0, 0], [])
+
+
+class OffScriptTool(ReachingTool):
+    """The tool of a one-arm family whose env ends an action by an outcome its controller does not name."""
+
+    async def step(self, episode: Episode, action: dict) -> tuple[list[dict] | None, dict]:
+        content, result = await super().step(episode, action)
+        return content, {**result, "outcome": "teleported"}
+
+
+def test_an_action_of_a_one_arm_family_ended_by_an_outcome_it_does_not_name_fails_its_episode(monkeypatch, tmp_path):
+    harness = DumpHarness(monkeypatch, tmp_path, 0.0, OffScriptTool(), TEXTS)
+
+    with pytest.raises(
+        ValueError, match=r"ReachingEnv ended by 'teleported', none of its OUTCOMES \('reached', 'done'\)"
+    ):
+        harness.run()
+    assert harness.reports == []  # at its first action: no record of it reaches the metrics
+    # the run's end, which the trainer raises at its next sample or wait for a batch
+    assert harness.faults == [
+        "an action of ReachingEnv ended by 'teleported', none of its OUTCOMES ('reached', 'done')"
+    ]
 
 
 class Vocabulary:

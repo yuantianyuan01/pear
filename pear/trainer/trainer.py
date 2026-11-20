@@ -38,8 +38,8 @@ class RestoredGroup:
 
 
 class SessionCapMixin:
-    """What a verl trainer does differently under PEAR's replay buffer: it builds the buffer and tags each prompt with
-    the tools its row selects."""
+    """What a verl trainer does differently under PEAR's replay buffer: it builds the buffer, which ends the run on a
+    fault the launch's tracker recorded, and tags each prompt with the tools its row selects."""
 
     def _replay_buffer_class(self, sampler_cls: type) -> type[PearReplayBuffer]:
         # a class PearReplayBuffer does not extend is a custom sampler, which verl's trainer would build instead of
@@ -60,6 +60,8 @@ class SessionCapMixin:
             max_inflight_sessions=max_inflight_sessions,
             # within the run's cap, what each family's servers take at once
             max_inflight_sessions_by_tool=None if max_inflight_sessions is None else self._session_caps_by_tool(),
+            # a fault an agent loop reported to the launch's tracker, which the runner claimed before building this
+            raise_run_fault=lambda: ProgressTracker.raise_on_fault(self.progress_tracker),
         )
 
     def _session_caps_by_tool(self) -> dict[str, int]:
@@ -374,9 +376,10 @@ class PearTrainerMixin(SessionCapMixin):
         # every reason an episode ends by, at 0 when none of the step's episodes ended by it
         for reason, count in {**{reason.value: 0 for reason in EndReason}, **stats["end_reason"]}.items():
             metrics[f"rollout/end_reason/{reason}"] = count
-        # the grounding in the turns' thinking and the actions' movement (rollout/grounding/*, rollout/move/*), each
-        # left out when the window has no turn or action it reads; an episode's turns and actions count whole in the
-        # step where it ended, so behind a per-policy-version analysis, its failures most (pear.monitor.behavior)
+        # the grounding in the turns' thinking and the actions' movement (rollout/grounding/*, rollout/move/*), over
+        # every env class and each of the tool config's (by_env/<class>/, with its counts), each ratio left out when
+        # the window has no turn or action it reads; an episode's turns and actions count whole in the step where it
+        # ended, so behind a per-policy-version analysis, its failures most (pear.monitor.behavior)
         metrics.update(stats["behavior"])
 
         # the batch's trajectories, without its padding rows (verl's copies of one of them)

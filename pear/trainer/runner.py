@@ -1,3 +1,4 @@
+import pkgutil
 import time
 from abc import ABC, abstractmethod
 from pprint import pprint
@@ -7,13 +8,14 @@ import transfer_queue as tq
 from omegaconf import DictConfig, OmegaConf
 
 from pear.agent_loop.manager import PearAgentLoopManager
+from pear.monitor.behavior import EnvClassSpec
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.rollout.server import PearVLLMReplica
 from pear.trainer.trainer import PearColocateTrainer, PearTrainer
 from pear.utils.logging_utils import get_logger
 from verl.trainer.ppo.v1 import AgentLoopManagerTQ
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
-from verl.utils.import_utils import load_class_from_fqn
+from verl.utils.import_utils import load_class_from_fqn, resolve_config_path
 from verl.utils.logging_utils import configure_verl_logging
 from verl.workers.rollout.llm_server import LLMServerClient
 
@@ -33,8 +35,13 @@ class PearTaskRunner(ABC):
         PearVLLMReplica.require_registered(config.actor_rollout_ref.rollout.name)
 
         # the launch's progress tracker first, which lives as long as this process: another launch of the run that still
-        # runs holds the run's, and this one ends here before it loads anything
-        progress_tracker = ProgressTracker.claim(config.run_dir, config.actor_rollout_ref.rollout.n)
+        # runs holds the run's, and this one ends here before it loads anything. Its behavior metrics are those of the
+        # env classes of the run's tool config, every one in every step, whichever ended episodes in it
+        tools = OmegaConf.load(resolve_config_path(config.actor_rollout_ref.rollout.multi_turn.tool_config_path)).tools
+        env_classes = [
+            EnvClassSpec.of(pkgutil.resolve_name(path)) for path in sorted({t.config.env_class for t in tools})
+        ]
+        progress_tracker = ProgressTracker.claim(config.run_dir, config.actor_rollout_ref.rollout.n, env_classes)
         tq.init(config.transfer_queue)
         trainer = None
         agent_loop_manager = None

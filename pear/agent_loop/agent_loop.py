@@ -12,7 +12,7 @@ import numpy as np
 from pear.agent_loop.episode import EndReason, Episode
 from pear.agent_loop.protocol import InvalidAction
 from pear.agent_loop.tool_parser import NoToolCall
-from pear.monitor.behavior import ONE_ARM_SCHEMA, move, turn_coords
+from pear.monitor.behavior import is_one_arm, move, turn_coords
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.sim.env import EpisodeLost
 from pear.utils.file_utils import append_line
@@ -114,9 +114,11 @@ class PearAgentLoop(ToolAgentLoop):
         ended_at = datetime.datetime.now().astimezone().isoformat()
         # uid is the prompt's id, shared by the n trajectories of a group; global_steps is the training step (both from
         # verl's batch)
-        # episode_uid is the Episode's own, by which the turn log and the call log name it
+        # episode_uid is the Episode's own, by which the turn log and the call log name it; env_class is its tool's env
+        # class's name, by which the behavior metrics split a run of several (by_env)
         record = {
             "env": self.episode.env_args,
+            "env_class": self.tool.env_class.__name__,
             "task": self.tool.env_class.task_name(self.episode.env_args),
             "success": self.episode.success,
             "done": self.episode.done,
@@ -133,18 +135,17 @@ class PearAgentLoop(ToolAgentLoop):
         if not validation:  # to the tracker of the launch, which runs in the run's directory
             # with what the grounding and movement metrics read of the episode (pear.monitor.behavior), which the log
             # line leaves out: the actions the environment carried out are the turns' with an action and no parse
-            # failure (an action that is none of the schema's has one), and the outcomes its controller names, a
-            # family of one arm's alone
-            moves, outcomes = [], []
-            if self.tool.env_class.SCHEMA == ONE_ARM_SCHEMA:
+            # failure (an action that is none of the schema's has one), a family of one arm's alone
+            moves = []
+            if is_one_arm(self.tool.env_class.SCHEMA):
                 moves = [
                     move(turn["action"], turn["executed"], turn["outcome"])
                     for turn in self.turns
                     if turn["action"] is not None and turn["parse_failure"] is None
                 ]
-                outcomes = list(self.tool.env_class.OUTCOMES)
-            behavior = {"turn_coords": self.turn_coords, "moves": moves, "outcomes": outcomes}
-            ProgressTracker.report_trajectory(self.config.run_dir, {**record, **behavior})
+            ProgressTracker.report_trajectory(
+                self.config.run_dir, {**record, "turn_coords": self.turn_coords, "moves": moves}
+            )
 
         if self.dumps_group(kwargs["uid"], validation, float(self.config.trajectory_dump.group_fraction)):
             # the policy versions are the replicas' weights (the trainer's step that made them) at the episode's first
@@ -295,6 +296,21 @@ class PearAgentLoop(ToolAgentLoop):
                 self.end_reason = EndReason.PARSE
                 return AgentState.TERMINATED
 
+        # a one-arm family's action ends by one of its controller's outcomes, which its move metrics name (by_env):
+        # another is the family's fault, which every episode of the family would hit: it ends the run, which the
+        # trainer stops at its next sample or wait for a batch (ProgressTracker.report_fault), and fails this episode
+        env_class = self.tool.env_class
+        if (
+            is_one_arm(env_class.SCHEMA)
+            and result["outcome"] is not None
+            and result["outcome"] not in env_class.OUTCOMES
+        ):
+            fault = (
+                f"an action of {env_class.__name__} ended by {result['outcome']!r}, none of its OUTCOMES "
+                f"{env_class.OUTCOMES}"
+            )
+            ProgressTracker.report_fault(self.config.run_dir, fault)
+            raise ValueError(fault)
         self.episode.update(result)
         self.seen_state = result["state"]
         self.turns[-1].update(outcome=result["outcome"], executed=result["executed"], native_actions=result["actions"])

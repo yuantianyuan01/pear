@@ -6,6 +6,7 @@ from typing import Any
 
 import ray
 
+from pear.monitor.behavior import EnvClassSpec
 from pear.monitor.rollout_window import RolloutWindows
 from pear.utils.logging_utils import get_logger
 from pear.utils.ray_utils import ON_RAY_HEAD
@@ -24,12 +25,13 @@ class ProgressTracker:
     NAME_PREFIX = "pear_progress:"  # its name: this, then its launch's run directory
     CALL_TIMEOUT_S = 120.0  # for an answer to a call of the trainer or the panel: one that does not come raises
 
-    def __init__(self, rollout_n: int) -> None:
+    def __init__(self, rollout_n: int, env_classes: list[EnvClassSpec]) -> None:
         self.start_time = time.time()
         self.first_step: int | None = None  # the trainer's first step, once it began it (begin)
         self.step: int | None = None  # the trainer's step under way, once it began its first
         self.turn_n = 0  # the turns of the launch's episodes
-        self.windows = RolloutWindows(rollout_n)
+        self.windows = RolloutWindows(rollout_n, env_classes)
+        self.fault: str | None = None  # the first fault of the rollout an agent loop reported (report_fault)
 
     @classmethod
     def actor_name(cls, run_dir: str) -> str:
@@ -37,14 +39,17 @@ class ProgressTracker:
         return cls.NAME_PREFIX + os.path.realpath(run_dir)
 
     @classmethod
-    def claim(cls, run_dir: str, rollout_n: int) -> ray.actor.ActorHandle:
-        """Called by a launch's runner as the launch begins, before it loads anything: the launch's tracker, which ends
-        with the caller's process or once this handle is gone. Its creation fails while another launch's tracker of the
-        run directory lives (a launch of the run that still runs)."""
+    def claim(cls, run_dir: str, rollout_n: int, env_classes: list[EnvClassSpec]) -> ray.actor.ActorHandle:
+        """Called by a launch's runner as the launch begins, before it loads anything: the launch's tracker, of the env
+        classes of the run's tool config, which ends with the caller's process or once this handle is gone. Its creation
+        fails while another launch's tracker of the run directory lives (a launch of the run that still runs)."""
+        # the window's errors (of its env classes) here, in seconds, before the actor would raise them at the trainer's
+        # first call, once the launch has loaded everything
+        RolloutWindows(rollout_n, env_classes)
         actor_cls = ray.remote(num_cpus=0)(cls)
 
         return actor_cls.options(name=cls.actor_name(run_dir), namespace=cls.NAMESPACE, resources=ON_RAY_HEAD).remote(
-            rollout_n
+            rollout_n, env_classes
         )
 
     @classmethod
@@ -75,6 +80,28 @@ class ProgressTracker:
             logger.warning("progress report failed: %s", exc)
 
     @classmethod
+    def report_fault(cls, run_dir: str, message: str) -> None:
+        """Fire-and-forget report from an agent loop of a fault of the rollout that ends the run, not its trajectory
+        alone (a family's env breaking its contract, which every episode of the family would hit): the trainer raises it
+        at its next sample or wait for a batch (raise_on_fault). Never raises."""
+        try:
+            tracker = cls.lookup(run_dir)
+            if tracker is None:
+                logger.error("fault report lost: the launch in %s has no progress tracker: %s", run_dir, message)
+                return
+            tracker.record_fault.remote(message)
+        except Exception as exc:  # the trajectory fails with the fault all the same
+            logger.error("fault report failed (%s): %s", exc, message)
+
+    @classmethod
+    def raise_on_fault(cls, tracker: ray.actor.ActorHandle) -> None:
+        """Called by the trainer's replay buffer as it samples and as it waits for a batch: raises the first fault an
+        agent loop reported (report_fault), which ends the run."""
+        fault = cls.call(tracker, "recorded_fault")
+        if fault is not None:
+            raise RuntimeError(f"the rollout reported a fault that ends the run: {fault}")
+
+    @classmethod
     def begin_launch(cls, tracker: ray.actor.ActorHandle, step: int) -> None:
         """Called by the trainer as it begins its first step, ``step``, before any of its episodes ends."""
         cls.call(tracker, "begin", step)
@@ -99,6 +126,13 @@ class ProgressTracker:
 
     def restore(self, prior_outcomes: dict[str, list[bool]]) -> None:
         self.windows.restore(prior_outcomes)
+
+    def record_fault(self, message: str) -> None:
+        if self.fault is None:  # the first: the others are of the same broken contract, or of its consequences
+            self.fault = message
+
+    def recorded_fault(self) -> str | None:
+        return self.fault
 
     def close(self, step: int) -> dict[str, Any]:
         stats = self.stats()

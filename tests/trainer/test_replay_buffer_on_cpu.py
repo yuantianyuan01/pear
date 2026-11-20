@@ -20,10 +20,12 @@ import uuid
 from dataclasses import dataclass, field
 
 import pytest
+import ray
 import torch
 import transfer_queue as tq
 from transfer_queue import KVBatchMeta
 
+from pear.monitor.progress_tracker import ProgressTracker
 from pear.trainer.replay_buffer import PearReplayBuffer
 
 # Small poll interval so the blocking consumer reacts to producer writes quickly.
@@ -44,6 +46,7 @@ def _replay_buffer(refill_fn, rollout_n: int, **arguments) -> PearReplayBuffer:
             "rollout_n": rollout_n,
             "max_inflight_sessions": None,
             "max_inflight_sessions_by_tool": None,
+            "raise_run_fault": lambda: None,  # a rollout without a fault
             **arguments,
         }
     )
@@ -495,6 +498,47 @@ def test_the_refill_gets_the_room_of_each_capped_tool(tq_init, partition_id):
             rb.wait_for_sampleable(global_steps=3, partition_id=partition_id, target_count=1)
         assert refill_calls == [(2, {"free_sessions_by_tool": {"sim": 2}})]
     finally:
+        _clear_partition(partition_id)
+
+
+def test_a_fault_the_rollout_reported_ends_a_wait_for_a_batch_that_would_never_fill(tq_init, partition_id, tmp_path):
+    # a family whose every episode fails: no group ever finishes, and the wait would refill without end
+    tracker = ProgressTracker.claim(str(tmp_path), 2, [])
+    try:
+        rb = _replay_buffer(
+            lambda num_prompts, **kwargs: num_prompts,
+            rollout_n=2,
+            raise_run_fault=lambda: ProgressTracker.raise_on_fault(tracker),
+        )
+        consumer = SampleConsumer(rb, partition_id, batch_size=1)
+        consumer.start()
+        consumer.join(timeout=10 * POLL_INTERVAL)
+        assert consumer.is_alive()  # waiting, as long as nothing reported a fault
+
+        ProgressTracker.report_fault(str(tmp_path), "an action of FrankaEnv ended by 'teleported'")
+
+        with pytest.raises(RuntimeError, match="ends the run: an action of FrankaEnv ended by 'teleported'"):
+            consumer.result_or_raise()
+    finally:
+        ray.kill(tracker)
+
+
+def test_a_fault_the_rollout_reported_ends_the_next_sample_though_its_batch_is_ready(tq_init, partition_id, tmp_path):
+    # a run of several families: the others' groups fill a batch without a wait
+    _produce(partition_id, [PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 1.0])]).join_and_check()
+    tracker = ProgressTracker.claim(str(tmp_path), 2, [])
+    try:
+        rb = _replay_buffer(
+            lambda num_prompts, **kwargs: num_prompts,
+            rollout_n=2,
+            raise_run_fault=lambda: ProgressTracker.raise_on_fault(tracker),
+        )
+        ProgressTracker.report_fault(str(tmp_path), "an action of FrankaEnv ended by 'teleported'")
+
+        with pytest.raises(RuntimeError, match="teleported"):
+            rb.sample(global_steps=1, partition_id=partition_id, batch_size=1)
+    finally:
+        ray.kill(tracker)
         _clear_partition(partition_id)
 
 

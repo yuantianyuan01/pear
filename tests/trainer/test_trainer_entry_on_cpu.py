@@ -6,7 +6,10 @@ from hydra.core.global_hydra import GlobalHydra
 from omegaconf import DictConfig, OmegaConf
 
 import verl.trainer.config
+from pear.envs.libero.env import LiberoEnv
+from pear.envs.robodojo.env import RoboDojoEnv
 from pear.eval.embodied import EmbodiedEvaluation
+from pear.monitor.behavior import EnvClassSpec
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.trainer import main as trainer_main
 from pear.trainer import runner
@@ -132,12 +135,23 @@ EVALUATION_OVERRIDES = [
     "+trainer.eval_step=7",
 ]
 # the part of a run's config its runner reads
+LIBERO_CONFIGS = REPO / "pear" / "envs" / "libero" / "configs"
 RUN_CONFIG = {
     "run_dir": "/runs/a_run",
     "transfer_queue": {"enable": False},
-    "actor_rollout_ref": {"rollout": {"name": "vllm", "n": 8}},
+    "actor_rollout_ref": {
+        "rollout": {
+            "name": "vllm",
+            "n": 8,
+            # a run of two env classes, whose behavior metrics its tracker gets from the tool config
+            "multi_turn": {
+                "tool_config_path": str(
+                    REPO / "examples/models/qwen3_8_27b_pear/train/libero_robodojo_tool_config.yaml"
+                )
+            },
+        }
+    },
 }
-LIBERO_CONFIGS = REPO / "pear" / "envs" / "libero" / "configs"
 # a run's episodes and the tool that plays them, as a recipe gives them
 EPISODE_OVERRIDES = [
     f"data.train_files=[{LIBERO_CONFIGS / 'libero_gso_all.json'}]",
@@ -295,8 +309,8 @@ def events(monkeypatch):
     events = []
     monkeypatch.setattr(runner, "tq", FakeTransferQueue(events))
 
-    def claim(run_dir: str, rollout_n: int) -> str:
-        events.append(f"claim {run_dir} {rollout_n}")
+    def claim(run_dir: str, rollout_n: int, env_classes: list[EnvClassSpec]) -> str:
+        events.append(f"claim {run_dir} {rollout_n} {env_classes}")
         return "the launch's progress tracker"
 
     monkeypatch.setattr(runner.ProgressTracker, "claim", staticmethod(claim))
@@ -319,7 +333,7 @@ def test_a_run_initializes_fits_and_always_cancels_the_rollout_finishes_tracking
     assert config.transfer_queue.enable
     # the launch's progress tracker before anything is loaded
     assert events == [
-        "claim /runs/a_run 8",
+        f"claim /runs/a_run 8 {[EnvClassSpec.of(LiberoEnv), EnvClassSpec.of(RoboDojoEnv)]}",
         "tq.init",
         "trainer",
         "init with the launch's progress tracker",
@@ -330,8 +344,29 @@ def test_a_run_initializes_fits_and_always_cancels_the_rollout_finishes_tracking
     ]
 
 
+class ArmWithoutGripperEnv:
+    """A one-arm family whose action has no gripper, which the move metrics read."""
+
+    SCHEMA = {"arm": ("x", "y", "z", "roll", "pitch", "yaw")}
+    OUTCOMES = ("reached",)
+
+
+def test_a_launch_whose_tool_config_has_a_one_arm_class_the_metrics_cannot_read_ends_before_its_tracker(
+    events, tmp_path
+):
+    tool_config = tmp_path / "tool_config.yaml"
+    tool_config.write_text(f"tools:\n  - config:\n      env_class: {__name__}:ArmWithoutGripperEnv\n")
+    config = OmegaConf.create(RUN_CONFIG)
+    config.actor_rollout_ref.rollout.multi_turn.tool_config_path = str(tool_config)
+
+    with pytest.raises(ValueError, match="ArmWithoutGripperEnv's SCHEMA is of one arm .* without the part 'gripper'"):
+        FakeRunner(events, fails=False).run(config)
+
+    assert events == []  # in seconds: no tracker, no transfer queue, no trainer
+
+
 def test_a_second_launch_of_a_run_ends_at_its_progress_tracker_before_it_loads_anything(monkeypatch, events):
-    def claim(run_dir: str, rollout_n: int) -> None:
+    def claim(run_dir: str, rollout_n: int, env_classes: list[EnvClassSpec]) -> None:
         raise ValueError(f"The name {ProgressTracker.actor_name(run_dir)} (namespace=pear) is already taken.")
 
     monkeypatch.setattr(runner.ProgressTracker, "claim", staticmethod(claim))

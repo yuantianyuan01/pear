@@ -6,6 +6,7 @@ import pytest
 
 from pear.agent_loop.agent_loop import PearAgentLoop
 from pear.agent_loop.episode import EndReason, Episode
+from pear.envs.libero.env import LiberoEnv
 from verl.experimental.agent_loop.tool_agent_loop import AgentState
 
 EPISODE_ACTIONS = 100  # the actions of a long episode, which the environment alone ends
@@ -13,6 +14,8 @@ EPISODE_ACTIONS = 100  # the actions of a long episode, which the environment al
 
 class FakeTool:
     """The environment: each action executes one native step; the episode ends with the ``done_at``-th action."""
+
+    env_class = LiberoEnv  # whose controller names the outcomes of its actions
 
     def __init__(self, done_at: int) -> None:
         self.done_at = done_at

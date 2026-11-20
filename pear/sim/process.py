@@ -4,6 +4,7 @@ import argparse
 import os
 import pickle
 import pkgutil
+import platform
 import signal
 import subprocess
 from multiprocessing import Pipe
@@ -20,6 +21,16 @@ class SimulatorProcess:
     file per start."""
 
     KILL_TIMEOUT_S = 10.0  # after SIGKILL, before a process stuck in the kernel is given up on
+    # OpenBLAS's kernel in every simulator process, by its host's architecture (platform.machine) and whatever its CPU.
+    # An OpenBLAS built with DYNAMIC_ARCH (that of numpy 1.26.4's wheel, OpenBLAS 0.3.23, in a family's environment)
+    # picks its kernel by the CPU it finds, per process: on x86-64 the generic Prescott on some hosts (and on a CPU it
+    # does not know, as a Xeon 8558P), SkylakeX (AVX-512) on others, whose results differ in the last bits; through
+    # contact-rich steps 10-20% of episodes then differ between hosts, about 3% in their success. Pinned, an episode
+    # replays the same on every host of an architecture. Each is the architecture's generic kernel, which runs on any of
+    # its hosts: Prescott, the kernel of the dev machine and of most past episodes, and on arm64 (the Grace hosts) ARMV8,
+    # where an x86 name would be no core of OpenBLAS's ("Core not found"). A simulator's BLAS calls are too small for
+    # the kernel's speed to matter. A host of another architecture has no simulator process
+    OPENBLAS_CORETYPE_BY_MACHINE = {"x86_64": "Prescott", "aarch64": "ARMV8"}
     # this repository's root, first on a process's path: its Python runs this module out of its server's tree
     PEAR_ROOT = Path(__file__).resolve().parents[2]
 
@@ -43,9 +54,24 @@ class SimulatorProcess:
             f"{env_class.__module__}.{env_class.__qualname__}",
         ]  # the class the process imports
         self.context_args = context_args  # its process context's arguments, after --
-        # the family's variables for it, with PEAR_ROOT ahead of the family's own entries of the path
+        # the family's variables for it, with PEAR_ROOT ahead of the family's own entries of the path and OpenBLAS's
+        # kernel pinned by the host's architecture; a family (or the environment it copied) that sets another kernel
+        # ends here
+        machine = platform.machine()
+        if machine not in self.OPENBLAS_CORETYPE_BY_MACHINE:
+            raise ValueError(
+                f"{name} of {env_class.__qualname__}: a host of {machine!r} has no pinned OpenBLAS kernel "
+                f"(SimulatorProcess.OPENBLAS_CORETYPE_BY_MACHINE: {', '.join(self.OPENBLAS_CORETYPE_BY_MACHINE)})"
+            )
+        coretype = self.OPENBLAS_CORETYPE_BY_MACHINE[machine]
+        if "OPENBLAS_CORETYPE" in variables and variables["OPENBLAS_CORETYPE"] != coretype:
+            raise ValueError(
+                f"{name} of {env_class.__qualname__}: its variables set OPENBLAS_CORETYPE="
+                f"{variables['OPENBLAS_CORETYPE']}, where every simulator process of a {machine} host runs {coretype}, "
+                f"the same on every host (SimulatorProcess.OPENBLAS_CORETYPE_BY_MACHINE)"
+            )
         python_path = os.pathsep.join(filter(None, [str(self.PEAR_ROOT), variables.get("PYTHONPATH")]))
-        self.variables = {**variables, "PYTHONPATH": python_path}
+        self.variables = {**variables, "PYTHONPATH": python_path, "OPENBLAS_CORETYPE": coretype}
         self.cwd = cwd
         self.log_dir = log_dir
 

@@ -4,7 +4,7 @@ import collections
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from pear.monitor.behavior import BehaviorWindow
+from pear.monitor.behavior import BehaviorWindow, EnvClassSpec
 
 
 class RolloutWindows:
@@ -14,17 +14,19 @@ class RolloutWindows:
     It holds only what the open window and the groups not judged yet need: of the open window's EPISODE_END records
     (PearAgentLoop.run) what its stats read, and their grounding and movement as sums (BehaviorWindow), by uid the
     successes of the episodes that the groups judged in no window yet ended before it, and the uids of the groups judged
-    (one per group the launch judged). A group is judged once, in the window where
+    (one per group the launch judged); the env classes of the run's tool config (``env_classes``), whose behavior
+    metrics every window has. A group is judged once, in the window where
     its ``rollout_n``-th episode ends, from its first ``rollout_n`` outcomes: a later episode of its uid counts as an
     episode alone. The sessions that a group restored from a checkpoint had stored (``restore``) come first, ended in
     an earlier launch, and count as no window's episodes."""
 
     RECORD_KEYS = ("uid", "success", "end_reason", "task")  # what the window keeps of a record
 
-    def __init__(self, rollout_n: int) -> None:
+    def __init__(self, rollout_n: int, env_classes: Sequence[EnvClassSpec]) -> None:
         self.rollout_n = rollout_n
+        self.env_classes = list(env_classes)
         self.window: list[dict[str, Any]] = []  # the open window's records (RECORD_KEYS), in the order they ended
-        self.behavior = BehaviorWindow()  # the open window's grounding and movement
+        self.behavior = BehaviorWindow(self.env_classes)  # the open window's grounding and movement
         # by uid, the successes of a group not judged yet, in the order its episodes ended before the open window
         self.pending: dict[str, list[bool]] = {}
         self.judged: set[str] = set()  # the uids of the groups judged in a closed window
@@ -36,10 +38,10 @@ class RolloutWindows:
             self.pending[uid] = [bool(success) for success in outcomes]
 
     def add(self, record: dict[str, Any]) -> None:
-        """An episode that ended in the open window: its EPISODE_END record with its turn_coords, moves and outcomes
-        (pear.monitor.behavior)."""
+        """An episode that ended in the open window: its EPISODE_END record (env_class included) with its turn_coords
+        and moves (pear.monitor.behavior)."""
+        self.behavior.add(record)  # first: one it refuses leaves the window as it was
         self.window.append({key: record[key] for key in self.RECORD_KEYS})
-        self.behavior.add(record)
 
     def stats(self) -> dict[str, Any]:
         """The open window's episodes, their successes, end reasons and per-task counts ``[episodes, successes]``; and
@@ -93,7 +95,7 @@ class RolloutWindows:
         self.judged.update(uid for uid, group in self.pending.items() if len(group) >= self.rollout_n)
         self.pending = {uid: group for uid, group in self.pending.items() if uid not in self.judged}
         self.window = []
-        self.behavior = BehaviorWindow()
+        self.behavior = BehaviorWindow(self.env_classes)
 
 
 def window_stats(
@@ -101,18 +103,20 @@ def window_stats(
     window_start: int,
     rollout_n: int,
     prior_outcomes: Mapping[str, Sequence[bool]],
+    env_classes: Sequence[EnvClassSpec],
 ) -> dict[str, Any]:
     """RolloutWindows.stats of one window of a launch's training episodes, for a reader of the launch's EPISODE_END
     records (a backfill of a run's train.log).
 
     ``records`` are the launch's EPISODE_END records in the order the episodes ended, up to the window's end, each with
-    the episode's ``turn_coords``, ``moves`` and ``outcomes`` (pear.monitor.behavior: a backfill builds them from the
-    run's sim logs, the turn log's and the call log's lines of the record's episode_uid, and the family's env class),
-    and the window is ``records[window_start:]``: consecutive windows count every episode once, each whole in the window
-    where it ended. ``prior_outcomes`` holds, by
-    uid, the successes of the sessions that the prompt groups the launch restored from its checkpoint had stored (the
-    trainer's RESTORED_OUTCOMES line; ``{}`` for a launch that restored none)."""
-    windows = RolloutWindows(rollout_n)
+    its env_class and the episode's ``turn_coords`` and ``moves`` (pear.monitor.behavior: a backfill builds them from
+    the run's sim logs, the turn log's and the call log's lines of the record's episode_uid), and the window is
+    ``records[window_start:]``: consecutive windows count every episode once, each whole in the window where it ended.
+    ``prior_outcomes`` holds, by uid, the successes of the sessions that the prompt groups the launch restored from its
+    checkpoint had stored (the trainer's RESTORED_OUTCOMES line; ``{}`` for a launch that restored none).
+    ``env_classes`` are the EnvClassSpec.of each env class of the run's tool config.
+    """
+    windows = RolloutWindows(rollout_n, env_classes)
     windows.restore(prior_outcomes)
     for record in records[:window_start]:
         windows.add(record)

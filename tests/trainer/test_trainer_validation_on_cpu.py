@@ -10,7 +10,9 @@ import transfer_queue as tq
 from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
 
-from pear.monitor.behavior import move
+from pear.envs.libero.env import LiberoEnv
+from pear.monitor import progress_tracker
+from pear.monitor.behavior import EnvClassSpec, move
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.monitor.rollout_window import RolloutWindows, window_stats
 from pear.trainer.trainer import PearColocateTrainer
@@ -20,6 +22,7 @@ STEPS = 5  # the run's training steps
 TEST_FREQ = 2  # a validation every TEST_FREQ steps, and at the last
 NODES = 8  # the run's (trainer.nnodes)
 RUN_DIR = "/runs/a_run"  # the run's directory, which names its launch's progress tracker
+ENV_CLASSES = [EnvClassSpec.of(LiberoEnv)]  # the env classes of the run's tool config
 REAL_BEGIN_LAUNCH = ProgressTracker.__dict__["begin_launch"]  # the fixture's trainer has a stand-in
 GENERATION_METRICS = ("training/turn_tokens/", "training/assistant_turns/")  # PearTrainerMixin.turn_token_metrics'
 
@@ -230,7 +233,7 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
     trainer.config.actor_rollout_ref = {"rollout": {"n": 2}}
     # the launch's own progress tracker, as the runner claims it, which fit begins
     monkeypatch.setattr(ProgressTracker, "begin_launch", REAL_BEGIN_LAUNCH)
-    trainer.progress_tracker = ProgressTracker.claim(RUN_DIR, 2)
+    trainer.progress_tracker = ProgressTracker.claim(RUN_DIR, 2, ENV_CLASSES)
     # a resumed launch: a group restored from the checkpoint had stored one successful session, and runs the other
     prior_outcomes = {"restored": [True]}
     # the episodes that end during each step, as the agent loops report them: in the first a group of mixed outcomes
@@ -257,7 +260,7 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
                 "end_reason": end_reason,
                 "turn_coords": [3, 0],
                 "moves": [moved],
-                "outcomes": ["reached", "stopped"],  # its controller's
+                "env_class": "LiberoEnv",
             }
             for uid, success, end_reason in step_episodes
         ]
@@ -306,7 +309,9 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
 
     logged = {data["training/global_step"]: data for data in trainer.logger.logged if "training/global_step" in data}
     assert sorted(logged) == list(range(1, STEPS + 1))
-    assert {key: value for key, value in logged[2].items() if key.startswith("rollout/")} == {
+    rollout = {key: value for key, value in logged[2].items() if key.startswith("rollout/")}
+    by_env = {key: rollout.pop(key) for key in list(rollout) if "/by_env/" in key}
+    assert rollout == {
         "rollout/episodes_done": 2,  # the restored group's stored session ended in the earlier launch
         "rollout/success": 2,
         "rollout/success_rate": 1.0,
@@ -335,16 +340,35 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
         "rollout/move/gripper_frac": 0.0,
         "rollout/move/noop_frac": 0.0,
         "rollout/move/native_steps/mean": 12.0,
+        # every outcome of LIBERO's controller
         "rollout/move/outcome/reached": 1.0,
         "rollout/move/outcome/stopped": 0.0,
+        "rollout/move/outcome/done": 0.0,
+        "rollout/move/outcome/budget": 0.0,
+        "rollout/move/outcome/timeout": 0.0,
         "rollout/move/success/translation_cm/mean": 5.0,
+    }
+    # a run of one env class: its own are the same, with their counts
+    assert by_env == {
+        **{
+            key.replace("rollout/grounding/", "rollout/grounding/by_env/LiberoEnv/"): value
+            for key, value in rollout.items()
+            if key.startswith("rollout/grounding/")
+        },
+        **{
+            key.replace("rollout/move/", "rollout/move/by_env/LiberoEnv/"): value
+            for key, value in rollout.items()
+            if key.startswith("rollout/move/")
+        },
+        "rollout/grounding/by_env/LiberoEnv/turns": 4,
+        "rollout/move/by_env/LiberoEnv/actions": 2,
     }
     # every step's are window_stats of the launch's episodes since the step before, each counted once
     launch = []
     for step_n, data in logged.items():
         window_start = len(launch)
         launch += records.get(step_n, [])
-        stats = window_stats(launch, window_start, 2, prior_outcomes)
+        stats = window_stats(launch, window_start, 2, prior_outcomes, ENV_CLASSES)
         assert (
             data["rollout/episodes_done"],
             data["rollout/success"],
@@ -372,7 +396,9 @@ def test_a_trajectory_without_turn_tokens_that_no_checkpoint_restored_fails_the_
 ):
     # the agent loops of a launch count every turn's tokens: a trajectory of this launch without them is a fault
     monkeypatch.setattr(trainer_base.PPOTrainer, "_compute_metrics", lambda *args, **kwargs: None)
-    monkeypatch.setattr(ProgressTracker, "close_step", staticmethod(lambda tracker, step: RolloutWindows(2).stats()))
+    monkeypatch.setattr(
+        ProgressTracker, "close_step", staticmethod(lambda tracker, step: RolloutWindows(2, ENV_CLASSES).stats())
+    )
     key = f"{uuid.uuid4().hex}_0_0"
     tq.kv_put(
         key=key,
@@ -394,7 +420,7 @@ def test_a_trajectory_without_turn_tokens_that_no_checkpoint_restored_fails_the_
 
 def test_a_launch_s_progress_tracker_is_its_own_and_one_per_run(tq_init, tmp_path):
     run, other_run = tmp_path / "run", tmp_path / "other_run"
-    tracker = ProgressTracker.claim(str(run), 2)
+    tracker = ProgressTracker.claim(str(run), 2, ENV_CLASSES)
     try:
         ProgressTracker.begin_launch(tracker, 3)
         # the agent loops and the panel find it by the run's directory, however it is written
@@ -403,7 +429,31 @@ def test_a_launch_s_progress_tracker_is_its_own_and_one_per_run(tq_init, tmp_pat
         assert ProgressTracker.lookup(str(other_run)) is None
         # a second launch of the run while the first lives: no silent sharing of its tracker
         with pytest.raises(ValueError, match="already taken"):
-            ProgressTracker.claim(str(run), 2)
+            ProgressTracker.claim(str(run), 2, ENV_CLASSES)
+    finally:
+        ray.kill(tracker)
+
+
+def test_a_launch_whose_env_classes_share_a_name_ends_at_its_tracker_s_claim_before_any_actor(monkeypatch, tmp_path):
+    def no_actor(*args, **kwargs):
+        raise AssertionError("the claim created the tracker's actor")
+
+    monkeypatch.setattr(progress_tracker.ray, "remote", no_actor)
+    other_libero = EnvClassSpec("LiberoEnv", True, ("reached",))  # another module's class of the same name
+
+    with pytest.raises(ValueError, match="share names"):
+        ProgressTracker.claim(str(tmp_path / "run"), 2, [*ENV_CLASSES, other_libero])
+
+
+def test_the_first_fault_an_agent_loop_reports_is_raised_by_the_launch_s_tracker(tq_init, tmp_path):
+    tracker = ProgressTracker.claim(str(tmp_path), 2, ENV_CLASSES)
+    try:
+        ProgressTracker.raise_on_fault(tracker)  # none yet
+        ProgressTracker.report_fault(str(tmp_path), "the first")
+        ProgressTracker.report_fault(str(tmp_path), "the second")
+
+        with pytest.raises(RuntimeError, match="the rollout reported a fault that ends the run: the first"):
+            ProgressTracker.raise_on_fault(tracker)
     finally:
         ray.kill(tracker)
 

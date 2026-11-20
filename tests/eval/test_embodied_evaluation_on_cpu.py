@@ -139,6 +139,7 @@ class WatchedReplayBuffer(PearReplayBuffer):
             rollout_n=1,
             max_inflight_sessions=None,
             max_inflight_sessions_by_tool=None,
+            raise_run_fault=lambda: None,  # an evaluation whose rollout reports no fault
             trainer_mode="colocate_async",
             trainer_config={},
             max_off_policy_threshold=5,
@@ -171,7 +172,8 @@ class QueueEvaluation(SpellingTrainer):
         self.train_dataset = range(episode_n)
         self.train_dataloader = []
         self.replay_buffer = replay_buffer
-        self.progress_tracker = ProgressTracker.claim(str(output_dir), 1)  # as the evaluation's runner claims it
+        # as the evaluation's runner claims it, here of no env class: no training episode ends in an evaluation
+        self.progress_tracker = ProgressTracker.claim(str(output_dir), 1, [])
 
 
 @pytest.mark.parametrize("response_lengths", [[3, 5], [4, 4]])

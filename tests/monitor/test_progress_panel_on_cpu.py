@@ -15,13 +15,17 @@ import pytest
 import ray
 
 from first_line import FirstLine
+from pear.envs.libero.env import LiberoEnv
 from pear.monitor import metrics as metrics_module
+from pear.monitor.behavior import EnvClassSpec
 from pear.monitor.driver_log import DriverLog
 from pear.monitor.metrics import ReplicaMetrics, ReplicaSnapshot
 from pear.monitor.progress_panel import PanelView, ProgressPanel, TrackerState
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.rollout.server import PearVLLMServer
 from repository import REPO
+
+ENV_CLASSES = [EnvClassSpec.of(LiberoEnv)]  # the env classes of the run's tool config
 
 COMM_CHARS = 15  # the kernel's comm field of a process, without its terminator
 RUNNING = TrackerState(TrackerState.RUNNING, 0.0)  # a tracker that answered
@@ -232,14 +236,14 @@ def ended(uid: str, success: bool, task: str) -> dict:
         "end_reason": "env",
         "turn_coords": [1],
         "moves": [],
-        "outcomes": [],
+        "env_class": "LiberoEnv",
     }
 
 
 def test_the_tracker_shows_the_step_under_way_and_hands_the_trainer_each_step_s_window():
     # a launch that begins at step 5: a group of mixed outcomes ends in its first step, and a group won ends one
     # episode in each step
-    tracker = ProgressTracker(rollout_n=2)
+    tracker = ProgressTracker(rollout_n=2, env_classes=ENV_CLASSES)
     assert (tracker.stats()["first_step"], tracker.stats()["step"]) == (None, None)  # claimed, the trainer loading
     tracker.begin(5)
     for uid, success, task in (("mixed", True, "task_1"), ("mixed", False, "task_1"), ("won", True, "task_2")):
@@ -269,7 +273,7 @@ def test_the_tracker_shows_the_step_under_way_and_hands_the_trainer_each_step_s_
 
 
 def test_the_tracker_judges_a_restored_group_with_the_sessions_it_had_stored_and_counts_none_of_them():
-    tracker = ProgressTracker(rollout_n=2)
+    tracker = ProgressTracker(rollout_n=2, env_classes=ENV_CLASSES)
     tracker.begin(5)
     tracker.restore({"restored": [True]})  # its first session ended before the checkpoint, in an earlier launch
     tracker.report(ended("restored", False, "task_1"))
@@ -365,7 +369,7 @@ def panel(tmp_path, sampled_replica, capsys):
 def test_a_panel_says_whether_and_since_when_it_reaches_the_tracker_and_never_shows_old_numbers(
     panel, monkeypatch, capsys
 ):
-    tracker = ProgressTracker(rollout_n=2)
+    tracker = ProgressTracker(rollout_n=2, env_classes=ENV_CLASSES)
     tracker.begin(4)
     tracker.report(ended("mixed", True, "task_1"))
     # before the launch claimed its tracker, then the tracker's stats, a call too slow, the tracker gone with its
@@ -404,7 +408,7 @@ def test_a_panel_says_whether_and_since_when_it_reaches_the_tracker_and_never_sh
 
 def test_progress_json_holds_the_trainer_s_step_and_the_phases_of_its_last_two_steps(panel, monkeypatch):
     # a launch begun at step 4 that validated before its first step and is in its second, its batch awaited
-    tracker = ProgressTracker(rollout_n=2)
+    tracker = ProgressTracker(rollout_n=2, env_classes=ENV_CLASSES)
     tracker.begin(4)
     LaunchTrackers(monkeypatch, tracker.stats())
     start = float(int(tracker.start_time) + 2)  # the driver's stamps are of whole seconds
@@ -439,7 +443,7 @@ def test_progress_json_holds_the_trainer_s_step_and_the_phases_of_its_last_two_s
     ids=["training before its first step", "training", "evaluation"],
 )
 def test_progress_json_holds_the_step_of_a_training_and_of_an_evaluation(panel, monkeypatch, phases, first_step, step):
-    tracker = ProgressTracker(rollout_n=2)
+    tracker = ProgressTracker(rollout_n=2, env_classes=ENV_CLASSES)
     tracker.begin(first_step)
     LaunchTrackers(monkeypatch, tracker.stats())
     start = float(int(tracker.start_time) + 2)

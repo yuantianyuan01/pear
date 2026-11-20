@@ -1,20 +1,61 @@
-import ast
+import array
+import collections
 import importlib
 import inspect
 import math
 import random
 import re
+from typing import Any
 
 import numpy as np
 import pytest
 
 from pear.envs.libero.env import LiberoEnv
-from pear.monitor.behavior import BehaviorWindow, move, turn_coords
+from pear.envs.robodojo.env import RoboDojoEnv
+from pear.monitor.behavior import BehaviorWindow, EnvClassSpec, is_one_arm, move, turn_coords
 from pear.monitor.rollout_window import RolloutWindows, window_stats
 
 ROLLOUT_N = 2  # the episodes of a prompt group
-FAMILIES = ("libero", "libero_plus", "libero_pro", "robolab", "robodojo")  # the packages of pear/envs with a controller
+FAMILIES = ("libero", "libero_plus", "libero_pro", "robolab", "robodojo")  # the packages of pear/envs with env classes
 STILL = {"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}  # an arm change of nothing
+ARM = ("x", "y", "z", "roll", "pitch", "yaw")
+
+
+class FrankaEnv:
+    """A one-arm family whose action has a clock's wait beside the arm and the gripper, and controller outcomes of
+    its own."""
+
+    SCHEMA = {"arm": ARM, "gripper": ("width",), "clock": ("time",)}
+    OUTCOMES = ("reached", "stopped", "done")
+
+
+class ArxEnv:
+    """A two-arm family with a clock."""
+
+    SCHEMA = {
+        "left_arm": ARM,
+        "right_arm": ARM,
+        "left_gripper": ("width",),
+        "right_gripper": ("width",),
+        "clock": ("time",),
+    }
+    OUTCOMES = ("reached", "stopped", "done")
+
+
+ENV_CLASSES = [EnvClassSpec.of(LiberoEnv)]  # a LIBERO run's tool config's
+MIXED = [EnvClassSpec.of(LiberoEnv), EnvClassSpec.of(FrankaEnv), EnvClassSpec.of(ArxEnv)]  # a run of three families
+# what a window of a LIBERO run has without a turn or an action: its env class's counts
+LIBERO_COUNTS = {"rollout/grounding/by_env/LiberoEnv/turns": 0, "rollout/move/by_env/LiberoEnv/actions": 0}
+
+
+def aggregates(behavior: dict) -> dict:
+    """The metrics over every env class (rollout/grounding/*, rollout/move/*), without each env class's own."""
+    return {key: value for key, value in behavior.items() if "/by_env/" not in key}
+
+
+def of_env(behavior: dict, name: str) -> dict:
+    """The metrics of the env class ``name`` under the keys over every class, its counts turns and actions."""
+    return {key.replace(f"by_env/{name}/", ""): value for key, value in behavior.items() if f"/by_env/{name}/" in key}
 
 
 def action(gripper: float = 0.0, **arm: float) -> dict:
@@ -27,12 +68,13 @@ def ended(
     success: bool,
     texts: list[str],
     calls: list[tuple[dict, int, str | None]],
-    outcomes: tuple[str, ...] = LiberoEnv.OUTCOMES,
+    env_class: str = "LiberoEnv",
 ) -> dict:
-    """An episode's record as PearAgentLoop.run reports it: its EPISODE_END record with what the behavior metrics read
-    of its turns' ``texts`` and of the ``calls`` (action, executed, outcome) the environment carried out, and the
-    outcomes its family's controller names (LIBERO's); the environment ended it, a failure too (its steps ran out)."""
+    """An episode's record as PearAgentLoop.run reports it: its EPISODE_END record of ``env_class`` with what the
+    behavior metrics read of its turns' ``texts`` and of the ``calls`` (action, executed, outcome) the environment
+    carried out; the environment ended it, a failure too (its steps ran out)."""
     return {
+        "env_class": env_class,
         "uid": uid,
         "success": success,
         "end_reason": "env",
@@ -40,7 +82,6 @@ def ended(
         "num_chunks": len(calls),
         "turn_coords": [turn_coords(text, "</think>") for text in texts],
         "moves": [move(*call) for call in calls],
-        "outcomes": list(outcomes),
     }
 
 
@@ -104,9 +145,9 @@ def test_a_window_s_grounding_and_movement_split_by_success():
         ),
     ]
 
-    behavior = window_stats(window, 0, ROLLOUT_N, {})["behavior"]
+    behavior = window_stats(window, 0, ROLLOUT_N, {}, ENV_CLASSES)["behavior"]
 
-    assert behavior == {
+    assert aggregates(behavior) == {
         "rollout/grounding/coord_turn_frac": pytest.approx(2 / 5),
         "rollout/grounding/coords_per_turn": pytest.approx(3 / 5),
         "rollout/grounding/coord_turn_frac/first_turn": pytest.approx(1 / 2),
@@ -135,96 +176,301 @@ def test_a_window_s_grounding_and_movement_split_by_success():
         "rollout/move/success/translation_cm/mean": pytest.approx(2.75),
         "rollout/move/failure/translation_cm/mean": pytest.approx(6.0),
     }
+    # a run of one env class: its own are the same, with its counts
+    assert of_env(behavior, "LiberoEnv") == {
+        **aggregates(behavior),
+        "rollout/grounding/turns": 5,
+        "rollout/move/actions": 4,
+    }
 
 
 def test_a_window_leaves_out_the_keys_it_has_no_turn_or_action_for():
-    assert window_stats([], 0, ROLLOUT_N, {})["behavior"] == {}
+    assert window_stats([], 0, ROLLOUT_N, {}, ENV_CLASSES)["behavior"] == LIBERO_COUNTS
     # episodes of one turn each, no action carried out, every one a success
-    behavior = window_stats([ended("parsed", True, ["(10, 10)</think>"], [])], 0, ROLLOUT_N, {})["behavior"]
+    behavior = window_stats([ended("parsed", True, ["(10, 10)</think>"], [])], 0, ROLLOUT_N, {}, ENV_CLASSES)
 
-    assert behavior == {
+    assert aggregates(behavior["behavior"]) == {
         "rollout/grounding/coord_turn_frac": 1.0,
         "rollout/grounding/coords_per_turn": 1.0,
         "rollout/grounding/coord_turn_frac/first_turn": 1.0,
         "rollout/grounding/success/coord_turn_frac": 1.0,
     }
+    assert of_env(behavior["behavior"], "LiberoEnv")["rollout/move/actions"] == 0
 
 
-def test_a_window_names_every_outcome_of_its_families_controllers_at_0_without_an_action_that_ended_so():
-    reaching = ended("reaching", True, [], [(action(x=1.0), 3, "reached")])
-    # a family of another schema reports no action and names no outcome
-    two_arms = ended("two arms", False, ["</think>"], [], outcomes=())
+def franka(seconds: float = 0.0, gripper: float = 0.0, **arm: float) -> dict:
+    """FrankaEnv's action: the arm's changes given, the others 0, the gripper's and a wait of ``seconds``."""
+    return {"arm": {**STILL, **arm}, "gripper": {"width": gripper}, "clock": {"time": seconds}}
 
-    outcomes = window_stats([reaching, two_arms], 0, ROLLOUT_N, {})["behavior"]
 
-    assert {key: value for key, value in outcomes.items() if key.startswith("rollout/move/outcome/")} == {
+def test_a_family_is_of_one_arm_by_an_arm_part_and_no_left_or_right_one():
+    assert is_one_arm(LiberoEnv.SCHEMA) and is_one_arm(FrankaEnv.SCHEMA)  # a clock beside the arm too
+    assert not is_one_arm(RoboDojoEnv.SCHEMA) and not is_one_arm(ArxEnv.SCHEMA)
+    assert not is_one_arm({"gripper": ("width",)})
+    assert [spec.one_arm for spec in MIXED] == [True, True, False]
+
+
+@pytest.mark.parametrize(
+    ("schema", "message"),
+    [
+        ({"arm": ARM, "clock": ("time",)}, "without the part 'gripper', whose width the move metrics read"),
+        (
+            {"arm": ARM[:5], "gripper": ("width",)},
+            "'arm' of x, y, z, roll, pitch, not of the x, y, z, roll, pitch, yaw",
+        ),
+        ({"arm": (*ARM, "elbow"), "gripper": ("width",)}, "'arm' of x, y, z, roll, pitch, yaw, elbow, not of the"),
+        ({"arm": ARM, "gripper": ("width", "force")}, "'gripper' of width, force, not of the width"),
+    ],
+    ids=["no gripper", "no yaw", "an elbow", "a gripper's force"],
+)
+def test_a_one_arm_class_without_exactly_the_arm_and_gripper_a_move_reads_is_refused_by_its_name(schema, message):
+    env_class = type("NewArmEnv", (), {"SCHEMA": schema, "OUTCOMES": ("reached",)})
+
+    with pytest.raises(ValueError, match=re.escape("NewArmEnv's SCHEMA is of one arm ") + ".*" + re.escape(message)):
+        EnvClassSpec.of(env_class)
+
+
+def test_a_one_arm_class_may_have_other_parts_and_a_two_arm_one_is_not_read_as_one():
+    assert EnvClassSpec.of(FrankaEnv) == EnvClassSpec("FrankaEnv", True, ("reached", "stopped", "done"))
+    assert EnvClassSpec.of(ArxEnv).one_arm is False
+
+
+def test_an_action_that_only_waits_changes_nothing():
+    assert move(franka(seconds=3.0), 25, "reached") == {
+        "translation_cm": 0.0,
+        "rotate": False,
+        "gripper": False,
+        "noop": True,
+        "executed": 25,
+        "outcome": "reached",
+    }
+    # a wait beside a change of the arm: the change alone counts
+    waiting_move = move(franka(seconds=3.0, x=2.0), 9, "reached")
+    assert (waiting_move["translation_cm"], waiting_move["noop"]) == (2.0, False)
+
+
+def test_a_mixed_run_s_window_has_each_family_s_metrics_and_those_of_its_one_arm_families_together():
+    # LIBERO: a success of two turns (the first grounded) and two actions; Franka: a failure of one grounded turn, a
+    # wait and a short move; Arx (two arms): a success of three turns (the second grounded), no move metrics
+    window = [
+        ended(
+            "libero",
+            True,
+            ["(10, 20) (30, 40)</think>{}", "</think>{}"],
+            [(action(x=3.0, y=4.0), 10, "reached"), (action(z=12.0), 20, "budget")],
+        ),
+        ended(
+            "franka",
+            False,
+            ["(10, 10)</think>{}"],
+            [(franka(seconds=2.0), 0, "reached"), (franka(x=1.0), 4, "stopped")],
+            env_class="FrankaEnv",
+        ),
+        ended("arx", True, ["</think>{}", "(55, 66)</think>{}", "</think>{}"], [], env_class="ArxEnv"),
+    ]
+
+    behavior = window_stats(window, 0, ROLLOUT_N, {}, MIXED)["behavior"]
+
+    expected = {
+        # every family's six turns
+        "rollout/grounding/coord_turn_frac": 3 / 6,
+        "rollout/grounding/coords_per_turn": 4 / 6,
+        "rollout/grounding/coord_turn_frac/first_turn": 2 / 3,
+        "rollout/grounding/coord_turn_frac/later_turns": 1 / 3,
+        "rollout/grounding/success/coord_turn_frac": 2 / 5,
+        "rollout/grounding/failure/coord_turn_frac": 1.0,
+        # the one-arm families' four actions: 5, 12, 0, 1 cm
+        "rollout/move/translation_cm/mean": 4.5,
+        "rollout/move/translation_cm/median": 3.0,
+        "rollout/move/translation_cm/p90": 5.0 + 0.7 * 7.0,
+        "rollout/move/translation_cm/share_lt1": 0.25,
+        "rollout/move/translation_cm/share_1to2": 0.25,
+        "rollout/move/translation_cm/share_2to5": 0.0,
+        "rollout/move/translation_cm/share_5to10": 0.25,
+        "rollout/move/translation_cm/share_ge10": 0.25,
+        "rollout/move/rotate_frac": 0.0,
+        "rollout/move/gripper_frac": 0.0,
+        "rollout/move/noop_frac": 0.25,
+        "rollout/move/native_steps/mean": 8.5,
+        # over all four actions, each outcome of either family's controller
+        "rollout/move/outcome/reached": 0.5,
+        "rollout/move/outcome/stopped": 0.25,
+        "rollout/move/outcome/done": 0.0,
+        "rollout/move/outcome/budget": 0.25,
+        "rollout/move/outcome/timeout": 0.0,
+        "rollout/move/success/translation_cm/mean": 8.5,
+        "rollout/move/failure/translation_cm/mean": 0.5,
+        # each family's own, over its own turns and actions
+        "rollout/grounding/by_env/LiberoEnv/turns": 2,
+        "rollout/grounding/by_env/LiberoEnv/coord_turn_frac": 0.5,
+        "rollout/grounding/by_env/LiberoEnv/coords_per_turn": 1.0,
+        "rollout/grounding/by_env/LiberoEnv/coord_turn_frac/first_turn": 1.0,
+        "rollout/grounding/by_env/LiberoEnv/coord_turn_frac/later_turns": 0.0,
+        "rollout/grounding/by_env/LiberoEnv/success/coord_turn_frac": 0.5,
+        "rollout/grounding/by_env/FrankaEnv/turns": 1,
+        "rollout/grounding/by_env/FrankaEnv/coord_turn_frac": 1.0,
+        "rollout/grounding/by_env/FrankaEnv/coords_per_turn": 1.0,
+        "rollout/grounding/by_env/FrankaEnv/coord_turn_frac/first_turn": 1.0,
+        "rollout/grounding/by_env/FrankaEnv/failure/coord_turn_frac": 1.0,
+        "rollout/grounding/by_env/ArxEnv/turns": 3,
+        "rollout/grounding/by_env/ArxEnv/coord_turn_frac": 1 / 3,
+        "rollout/grounding/by_env/ArxEnv/coords_per_turn": 1 / 3,
+        "rollout/grounding/by_env/ArxEnv/coord_turn_frac/first_turn": 0.0,
+        "rollout/grounding/by_env/ArxEnv/coord_turn_frac/later_turns": 0.5,
+        "rollout/grounding/by_env/ArxEnv/success/coord_turn_frac": 1 / 3,
+        "rollout/move/by_env/LiberoEnv/actions": 2,
+        "rollout/move/by_env/LiberoEnv/translation_cm/mean": 8.5,
+        "rollout/move/by_env/LiberoEnv/translation_cm/median": 8.5,
+        "rollout/move/by_env/LiberoEnv/translation_cm/p90": 5.0 + 0.9 * 7.0,
+        "rollout/move/by_env/LiberoEnv/translation_cm/share_lt1": 0.0,
+        "rollout/move/by_env/LiberoEnv/translation_cm/share_1to2": 0.0,
+        "rollout/move/by_env/LiberoEnv/translation_cm/share_2to5": 0.0,
+        "rollout/move/by_env/LiberoEnv/translation_cm/share_5to10": 0.5,
+        "rollout/move/by_env/LiberoEnv/translation_cm/share_ge10": 0.5,
+        "rollout/move/by_env/LiberoEnv/rotate_frac": 0.0,
+        "rollout/move/by_env/LiberoEnv/gripper_frac": 0.0,
+        "rollout/move/by_env/LiberoEnv/noop_frac": 0.0,
+        "rollout/move/by_env/LiberoEnv/native_steps/mean": 15.0,
+        "rollout/move/by_env/LiberoEnv/outcome/reached": 0.5,
+        "rollout/move/by_env/LiberoEnv/outcome/stopped": 0.0,
+        "rollout/move/by_env/LiberoEnv/outcome/done": 0.0,
+        "rollout/move/by_env/LiberoEnv/outcome/budget": 0.5,
+        "rollout/move/by_env/LiberoEnv/outcome/timeout": 0.0,
+        "rollout/move/by_env/LiberoEnv/success/translation_cm/mean": 8.5,
+        "rollout/move/by_env/FrankaEnv/actions": 2,
+        "rollout/move/by_env/FrankaEnv/translation_cm/mean": 0.5,
+        "rollout/move/by_env/FrankaEnv/translation_cm/median": 0.5,
+        "rollout/move/by_env/FrankaEnv/translation_cm/p90": 0.9,
+        "rollout/move/by_env/FrankaEnv/translation_cm/share_lt1": 0.5,
+        "rollout/move/by_env/FrankaEnv/translation_cm/share_1to2": 0.5,
+        "rollout/move/by_env/FrankaEnv/translation_cm/share_2to5": 0.0,
+        "rollout/move/by_env/FrankaEnv/translation_cm/share_5to10": 0.0,
+        "rollout/move/by_env/FrankaEnv/translation_cm/share_ge10": 0.0,
+        "rollout/move/by_env/FrankaEnv/rotate_frac": 0.0,
+        "rollout/move/by_env/FrankaEnv/gripper_frac": 0.0,
+        "rollout/move/by_env/FrankaEnv/noop_frac": 0.5,  # the wait
+        "rollout/move/by_env/FrankaEnv/native_steps/mean": 2.0,
+        # its own controller's outcomes alone
+        "rollout/move/by_env/FrankaEnv/outcome/reached": 0.5,
+        "rollout/move/by_env/FrankaEnv/outcome/stopped": 0.5,
+        "rollout/move/by_env/FrankaEnv/outcome/done": 0.0,
+        "rollout/move/by_env/FrankaEnv/failure/translation_cm/mean": 0.5,
+    }
+    assert behavior == pytest.approx(expected)
+    assert set(behavior) == set(expected)
+
+
+def test_a_window_has_the_counts_of_every_env_class_of_the_tool_config_and_no_ratio_without_its_turns_or_actions():
+    counts = {
+        "rollout/grounding/by_env/LiberoEnv/turns": 0,
+        "rollout/grounding/by_env/FrankaEnv/turns": 0,
+        "rollout/grounding/by_env/ArxEnv/turns": 0,
+        "rollout/move/by_env/LiberoEnv/actions": 0,
+        "rollout/move/by_env/FrankaEnv/actions": 0,
+    }
+    assert window_stats([], 0, ROLLOUT_N, {}, MIXED)["behavior"] == counts
+
+    # only LIBERO's episodes ended in the window: the other families' counts at 0 and none of their ratios
+    libero_only = [ended("libero", True, ["</think>"], [(action(x=1.0), 3, "reached")])]
+    behavior = window_stats(libero_only, 0, ROLLOUT_N, {}, MIXED)["behavior"]
+
+    assert of_env(behavior, "FrankaEnv") == {"rollout/grounding/turns": 0, "rollout/move/actions": 0}
+    assert of_env(behavior, "ArxEnv") == {"rollout/grounding/turns": 0}
+    assert (
+        behavior["rollout/grounding/by_env/LiberoEnv/turns"],
+        behavior["rollout/move/by_env/LiberoEnv/actions"],
+    ) == (
+        1,
+        1,
+    )
+    # the keys over every family name the outcomes of both one-arm families', those none ended by at 0
+    assert {key: value for key, value in behavior.items() if key.startswith("rollout/move/outcome/")} == {
         "rollout/move/outcome/reached": 1.0,
         "rollout/move/outcome/stopped": 0.0,
         "rollout/move/outcome/done": 0.0,
         "rollout/move/outcome/budget": 0.0,
         "rollout/move/outcome/timeout": 0.0,
     }
-    # the outcomes of every family whose episodes ended in the window, RoboLab's diverged with LIBERO's
-    diverged = ended("diverged", False, [], [(action(z=2.0), 1, "diverged")], outcomes=("reached", "diverged"))
-    both = window_stats([reaching, diverged], 0, ROLLOUT_N, {})["behavior"]
-    assert (both["rollout/move/outcome/diverged"], both["rollout/move/outcome/timeout"]) == (0.5, 0.0)
+    # the same keys in a window where every family ended an episode alike
+    alike = libero_only + [
+        ended("franka", True, ["</think>"], [(franka(x=1.0), 3, "reached")], env_class="FrankaEnv"),
+        ended("arx", True, ["</think>"], [], env_class="ArxEnv"),
+    ]
+    every_family = window_stats(alike, 0, ROLLOUT_N, {}, MIXED)["behavior"]
+    assert set(aggregates(every_family)) == set(aggregates(behavior))
+    assert set(of_env(every_family, "FrankaEnv")) == set(of_env(behavior, "LiberoEnv")) - {
+        f"rollout/move/outcome/{outcome}" for outcome in ("budget", "timeout")
+    }
 
 
-def returned_outcomes(controller: type) -> set[str]:
-    """The text constants a controller's code returns as an action's outcome: a return's value, the last of a returned
-    tuple, either branch of a conditional one."""
-    outcomes = set()
-    for node in ast.walk(ast.parse(inspect.getsource(inspect.getmodule(controller)))):
-        if isinstance(node, ast.Return) and node.value is not None:
-            value = node.value.elts[-1] if isinstance(node.value, ast.Tuple) else node.value
-            branches = [value.body, value.orelse] if isinstance(value, ast.IfExp) else [value]
-            outcomes |= {branch.value for branch in branches if isinstance(branch, ast.Constant)}
+def test_a_window_refuses_an_episode_of_no_env_class_of_the_run_moves_of_two_arms_and_an_outcome_none_names():
+    windows = RolloutWindows(ROLLOUT_N, MIXED)
+    windows.add(ended("libero", True, ["(10, 10)</think>"], [(action(x=1.0), 3, "reached")]))
+    before = windows.stats()
 
-    return {outcome for outcome in outcomes if isinstance(outcome, str)}
+    with pytest.raises(ValueError, match="RoboLabEnv, which is none of the run's env classes"):
+        windows.add(ended("robolab", True, [], [], env_class="RoboLabEnv"))
+    with pytest.raises(ValueError, match="ArxEnv has move records"):
+        windows.add(ended("arx", True, [], [(action(), 1, "reached")], env_class="ArxEnv"))
+    # LIBERO's budget is no outcome of Franka's controller
+    with pytest.raises(ValueError, match=r"FrankaEnv ended by \['budget'\], none of its OUTCOMES"):
+        windows.add(
+            ended("franka", False, ["</think>"], [(franka(x=1.0), 3, "reached"), (franka(), 0, "budget")], "FrankaEnv")
+        )
+
+    assert windows.stats() == before  # each refused as a whole
+    # two env classes of one name would mix their by_env keys
+    with pytest.raises(ValueError, match="share names"):
+        BehaviorWindow([EnvClassSpec.of(LiberoEnv), EnvClassSpec("LiberoEnv", True, ("reached",))])
 
 
 @pytest.mark.parametrize("family", FAMILIES)
-def test_a_family_names_the_outcomes_its_controller_returns(family):
-    controller = importlib.import_module(f"pear.envs.{family}.controller").MotionController
-    env_module = importlib.import_module(f"pear.envs.{family}.env")
+def test_every_env_class_names_the_outcomes_of_its_controller(family):
+    module = importlib.import_module(f"pear.envs.{family}.env")
     env_classes = [
-        cls for cls in vars(env_module).values() if inspect.isclass(cls) and cls.__module__ == env_module.__name__
+        cls
+        for cls in vars(module).values()
+        if inspect.isclass(cls) and cls.__module__ == module.__name__ and hasattr(cls, "SCHEMA")
     ]
 
-    assert set(controller.OUTCOMES) == returned_outcomes(controller)
-    assert env_classes and all(cls.OUTCOMES is controller.OUTCOMES for cls in env_classes if hasattr(cls, "SCHEMA"))
+    assert env_classes
+    for env_class in env_classes:
+        assert isinstance(env_class.OUTCOMES, tuple) and env_class.OUTCOMES
+        assert all(isinstance(outcome, str) for outcome in env_class.OUTCOMES)
+        assert EnvClassSpec.of(env_class).outcomes == env_class.OUTCOMES
 
 
 def test_a_window_counts_the_episodes_that_ended_in_it_alone():
     earlier = [ended("a", True, ["(10, 10)</think>"] * 3, [(action(x=20.0), 5, "reached")])]
     window = [ended("a", False, ["</think>"], [(action(x=1.5), 7, "stopped")])]
 
-    behavior = window_stats(earlier + window, 1, ROLLOUT_N, {})["behavior"]
+    behavior = window_stats(earlier + window, 1, ROLLOUT_N, {}, ENV_CLASSES)["behavior"]
 
-    assert behavior == window_stats(window, 0, ROLLOUT_N, {})["behavior"]
+    assert behavior == window_stats(window, 0, ROLLOUT_N, {}, ENV_CLASSES)["behavior"]
     assert (behavior["rollout/grounding/coord_turn_frac"], behavior["rollout/move/translation_cm/mean"]) == (0.0, 1.5)
     assert "rollout/move/success/translation_cm/mean" not in behavior
     # the launch's windows one after another: a closed window's episodes count in no later one
-    windows = RolloutWindows(ROLLOUT_N)
+    windows = RolloutWindows(ROLLOUT_N, ENV_CLASSES)
     windows.add(earlier[0])
     windows.close()
     windows.add(window[0])
     assert windows.stats()["behavior"] == behavior
     windows.close()
-    assert windows.stats()["behavior"] == {}
+    assert windows.stats()["behavior"] == LIBERO_COUNTS
 
 
 def test_the_windows_keep_no_turn_or_action_of_an_episode():
     # long episodes: what an open window holds of each is the fields of its stats, and sums
-    windows = RolloutWindows(ROLLOUT_N)
+    windows = RolloutWindows(ROLLOUT_N, ENV_CLASSES)
     for index in range(20):
         windows.add(ended(f"{index}", index % 2 == 0, ["(10, 10)</think>"] * 1000, []))
 
     assert all(set(record) == set(RolloutWindows.RECORD_KEYS) for record in windows.window)
-    assert len(windows.behavior.turn_n) == len(windows.behavior.coord_turn_n) == 4  # (class, first turn or later)
+    # by (env class, class, first turn or later)
+    assert len(windows.behavior.turn_n) == len(windows.behavior.coord_turn_n) == 4
     assert windows.stats()["behavior"]["rollout/grounding/coord_turn_frac"] == 1.0
     windows.close()
-    assert not windows.behavior.turn_n and windows.stats()["behavior"] == {}
+    assert not windows.behavior.turn_n and windows.stats()["behavior"] == LIBERO_COUNTS
 
 
 # The offline analysis (behavior_trend.py's rows, report.py's g_stats and m_stats), as it reads a run's sim logs: its
@@ -327,7 +573,7 @@ def test_a_window_s_metrics_are_the_offline_analysis_s_over_its_episodes(seed):
     records = [ended(f"group {index // ROLLOUT_N}", *episode) for index, episode in enumerate(episodes)]
     window_start = draws.randint(0, len(records) - 1)
 
-    behavior = window_stats(records, window_start, ROLLOUT_N, {})["behavior"]
+    behavior = aggregates(window_stats(records, window_start, ROLLOUT_N, {}, ENV_CLASSES)["behavior"])
 
     expected = offline_metrics(episodes[window_start:])
     assert behavior == pytest.approx(expected)
@@ -340,11 +586,116 @@ def test_a_window_sums_its_episodes_in_any_order():
         ended(f"{index}", draws.random() < 0.5, [random_text(draws) for _ in range(3)], [random_call(draws)])
         for index in range(30)
     ]
-    shuffled = BehaviorWindow()
-    in_order = BehaviorWindow()
+    shuffled = BehaviorWindow(ENV_CLASSES)
+    in_order = BehaviorWindow(ENV_CLASSES)
     for record in episodes:
         in_order.add(record)
     for record in draws.sample(episodes, len(episodes)):
         shuffled.add(record)
 
     assert shuffled.metrics() == pytest.approx(in_order.metrics())
+
+
+class MergedBehaviorWindow:
+    """The window of the merged round of one env class per run (pear/monitor/behavior.py's BehaviorWindow before env
+    classes), verbatim but for its name and this docstring: what a LIBERO run logged, which its keys over every env
+    class go on to log."""
+
+    CLASSES = ("success", "failure")
+    # the shares of the actions' translations, by their bins in cm: [low, high)
+    TRANSLATION_BINS_CM = {
+        "lt1": (0.0, 1.0),
+        "1to2": (1.0, 2.0),
+        "2to5": (2.0, 5.0),
+        "5to10": (5.0, 10.0),
+        "ge10": (10.0, math.inf),
+    }
+
+    def __init__(self) -> None:
+        # the turns and those with a pixel coordinate in their thinking, by (class, the episode's first turn or not)
+        self.turn_n: collections.Counter[tuple[str, bool]] = collections.Counter()
+        self.coord_turn_n: collections.Counter[tuple[str, bool]] = collections.Counter()
+        self.coord_n = 0  # the pixel coordinates of every turn
+        self.translations = {cls: array.array("d") for cls in self.CLASSES}  # the actions' translations (cm), by class
+        self.move_n: collections.Counter[str] = collections.Counter()  # the actions that rotate, grip, change nothing
+        self.executed_n = 0  # the native steps the actions executed
+        self.outcome_n: collections.Counter[str | None] = collections.Counter()  # the actions by their outcome
+        self.outcomes: set[str] = set()  # the outcomes the window's families name, each a metric even at 0
+
+    def add(self, record: dict[str, Any]) -> None:
+        """An episode that ended in the window."""
+        cls = "success" if record["success"] else "failure"
+        for index, coords in enumerate(record["turn_coords"]):
+            self.turn_n[cls, index == 0] += 1
+            self.coord_turn_n[cls, index == 0] += coords > 0
+            self.coord_n += coords
+        for action in record["moves"]:
+            self.translations[cls].append(action["translation_cm"])
+            self.move_n.update(name for name in ("rotate", "gripper", "noop") if action[name])
+            self.executed_n += action["executed"]
+            self.outcome_n[action["outcome"]] += 1
+        self.outcomes.update(record["outcomes"])
+
+    def metrics(self) -> dict[str, float]:
+        """The window's rollout/grounding/* and rollout/move/* metrics under their logged keys; a key whose turns or
+        actions the window has none of is left out."""
+        metrics = {}
+
+        turn_n = sum(self.turn_n.values())
+        if turn_n:
+            metrics["rollout/grounding/coord_turn_frac"] = sum(self.coord_turn_n.values()) / turn_n
+            metrics["rollout/grounding/coords_per_turn"] = self.coord_n / turn_n
+        for first, name in ((True, "first_turn"), (False, "later_turns")):
+            position_n = sum(self.turn_n[cls, first] for cls in self.CLASSES)
+            if position_n:
+                metrics[f"rollout/grounding/coord_turn_frac/{name}"] = (
+                    sum(self.coord_turn_n[cls, first] for cls in self.CLASSES) / position_n
+                )
+        for cls in self.CLASSES:
+            class_n = self.turn_n[cls, True] + self.turn_n[cls, False]
+            if class_n:
+                metrics[f"rollout/grounding/{cls}/coord_turn_frac"] = (
+                    self.coord_turn_n[cls, True] + self.coord_turn_n[cls, False]
+                ) / class_n
+
+        translations = np.concatenate([np.array(self.translations[cls], dtype=np.float64) for cls in self.CLASSES])
+        if translations.size:
+            metrics["rollout/move/translation_cm/mean"] = float(translations.mean())
+            metrics["rollout/move/translation_cm/median"] = float(np.median(translations))
+            metrics["rollout/move/translation_cm/p90"] = float(np.percentile(translations, 90))
+            for name, (low, high) in self.TRANSLATION_BINS_CM.items():
+                metrics[f"rollout/move/translation_cm/share_{name}"] = float(
+                    np.mean((translations >= low) & (translations < high))
+                )
+            for name in ("rotate", "gripper", "noop"):
+                metrics[f"rollout/move/{name}_frac"] = self.move_n[name] / translations.size
+            metrics["rollout/move/native_steps/mean"] = self.executed_n / translations.size
+            # over every action, each outcome its families name (0 for one none of the window's ended by): those no
+            # controller ran (outcome None) have no key of their own
+            for outcome in self.outcomes | {outcome for outcome in self.outcome_n if outcome is not None}:
+                metrics[f"rollout/move/outcome/{outcome}"] = self.outcome_n[outcome] / translations.size
+        for cls in self.CLASSES:
+            if self.translations[cls]:
+                metrics[f"rollout/move/{cls}/translation_cm/mean"] = float(np.mean(self.translations[cls]))
+
+        return metrics
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_a_libero_run_logs_the_keys_over_every_env_class_as_the_window_of_one_env_class_did(seed):
+    draws = random.Random(seed)
+    records = [
+        ended(
+            f"{index}",
+            draws.random() < 0.4,
+            [random_text(draws) for _ in range(draws.randint(0, 5))],
+            [random_call(draws) for _ in range(draws.randint(0, 5))],
+        )
+        for index in range(draws.randint(0, 60))
+    ]
+    merged, window = MergedBehaviorWindow(), BehaviorWindow(ENV_CLASSES)
+    for record in records:
+        merged.add({**record, "outcomes": list(LiberoEnv.OUTCOMES)})  # what its records carried
+        window.add(record)
+
+    assert aggregates(window.metrics()) == merged.metrics()  # the same values, to the bit
