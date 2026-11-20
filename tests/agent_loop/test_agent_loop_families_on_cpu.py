@@ -20,7 +20,9 @@ SAMPLE_LIMIT = 16  # verl's data.*_max_samples, which would cut an episode file'
 # with PearAgentLoopManager's mark of a validation's dispatch
 ROW = {"uid": "the row's prompt group", "global_steps": 3, "session_id": 0, "validation": False}
 # the run's config as the loop reads it: no trajectory dump
-CONFIG = OmegaConf.create({"run_dir": "/nowhere", "trajectory_dump": {"group_fraction": 0.0}})
+CONFIG = OmegaConf.create(
+    {"run_dir": "/nowhere", "trajectory_dump": {"group_fraction": 0.0}, "episode_frames": {"save": False}}
+)
 
 
 class FamilyTool:
@@ -47,7 +49,7 @@ def test_a_trajectory_plays_its_episode_in_the_tool_its_row_selects(monkeypatch)
     async def base_run(loop, sampling_params, **kwargs):
         played_tools.append(loop.tool)
         loop.end_reason = EndReason.ENV
-        return types.SimpleNamespace(reward_score=None, extra_fields={})
+        return types.SimpleNamespace(reward_score=None, extra_fields={"min_global_steps": 3, "max_global_steps": 3})
 
     monkeypatch.setattr(ToolAgentLoop, "run", base_run)
     # the progress tracker is a Ray actor: a report from here would start a Ray cluster in the test's process
@@ -92,7 +94,7 @@ def test_a_trajectory_takes_its_tool_s_response_budget_and_the_run_s_otherwise(m
     async def base_run(loop, sampling_params, **kwargs):
         budgets.append(loop.response_budget)
         loop.end_reason = EndReason.ENV
-        return types.SimpleNamespace(reward_score=None, extra_fields={})
+        return types.SimpleNamespace(reward_score=None, extra_fields={"min_global_steps": 3, "max_global_steps": 3})
 
     monkeypatch.setattr(ToolAgentLoop, "run", base_run)
     monkeypatch.setattr(ProgressTracker, "report_trajectory", staticmethod(lambda run_dir, record: None))

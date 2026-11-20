@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import io
 import json
 import os
+import re
 import time
+import zipfile
 from typing import Any
 
 import numpy as np
@@ -36,6 +39,14 @@ class PearAgentLoop(ToolAgentLoop):
     MAX_RESTARTS = 2
     # under the run directory: the trajectory dump, a JSON line per dumped episode in episodes-<host>-<pid>.jsonl
     DUMP_DIR_NAME = "trajectories"
+    # under the run directory: every episode's frames file (episode_frames), <UTC hour of its end>/<episode uid>.zip
+    FRAMES_DIR_NAME = "frames"
+    FRAMES_HOUR_FORMAT = "%Y%m%dT%HZ"  # a directory per hour: ~2800 files of a 1700-episode step every ~40 min
+    # how a frames file stores each frame: JPEG at quality 90 without chroma subsampling (pear/configs/base.yaml says
+    # why); a frame of another mode than RGB or L is no JPEG and fails its trajectory
+    FRAME_FORMAT, FRAME_SUFFIX, FRAME_OPTIONS = "JPEG", "jpg", {"quality": 90, "subsampling": 0}
+    # the label of a frame in its observation, which names its camera (EnvironmentTool._observation)
+    CAMERA_LABEL = re.compile(r"\[(.+)\]")
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -50,6 +61,9 @@ class PearAgentLoop(ToolAgentLoop):
         # the episode is dumped)
         self.turns: list[dict[str, Any]] = []
         self.turn_coords: list[int] = []  # the pixel coordinates in each turn's thinking (pear.monitor.behavior)
+        # the content of each observation the model read, its user turns' in order (the initial one first): turn k
+        # answered the k-th; the frames file's (references to the conversation's own blocks, no copies of the frames)
+        self.observations: list[list[dict[str, Any]]] = []
         # the token that closes a turn's thinking: the family's parser's THINK_END, one token of the model's vocabulary
         # (an unknown token converts to the tokenizer's unknown one, or to None); a family without THINK_END does not
         # think, and has none
@@ -111,9 +125,33 @@ class PearAgentLoop(ToolAgentLoop):
 
         # the episode's end on this host's clock, with its zone: a resumed run plays again the sessions that ended after
         # its checkpoint, whose two episodes it tells apart and orders
-        ended_at = datetime.datetime.now().astimezone().isoformat()
+        ended = datetime.datetime.now().astimezone()
+        ended_at = ended.isoformat()
+        # every episode's frames, a file each (episode_frames.save): "saved", "failed" when the storage refused the
+        # file (the episode goes on: rollout/frames_write_failures counts a step's), "off" without the frames files
+        frames = "off"
+        if self.config.episode_frames.save:
+            hour = ended.astimezone(datetime.timezone.utc).strftime(self.FRAMES_HOUR_FORMAT)
+            path = os.path.join(self.config.run_dir, self.FRAMES_DIR_NAME, hour, f"{self.episode.uid}.zip")
+            episode = {
+                "episode_uid": self.episode.uid,
+                "uid": kwargs["uid"],
+                "session_id": int(kwargs["session_id"]),
+                "step": int(kwargs["global_steps"]),
+                "min_policy_version": output.extra_fields["min_global_steps"],
+                "max_policy_version": output.extra_fields["max_global_steps"],
+                "validation": validation,
+                "env_class": self.tool.env_class.__name__,
+                "task": self.tool.env_class.task_name(self.episode.env_args),
+                "env": self.episode.env_args,
+                "success": self.episode.success,
+                "end_reason": self.end_reason.value,
+                "ended_at": ended_at,
+            }
+            frames = await self.loop.run_in_executor(None, self._write_frames, path, episode)
         # uid is the prompt's id, shared by the n trajectories of a group; global_steps is the training step (both from
-        # verl's batch)
+        # verl's batch); session_id is the group's session, which a resumed run plays again: with the policy versions
+        # (the replicas' weights at the episode's first and last token) it pairs a frames file with its record
         # episode_uid is the Episode's own, by which the turn log and the call log name it; env_class is its tool's env
         # class's name, by which the behavior metrics split a run of several (by_env)
         record = {
@@ -126,10 +164,14 @@ class PearAgentLoop(ToolAgentLoop):
             "num_chunks": self.episode.num_chunks,
             "executed_steps": len(self.episode.actions),
             "uid": kwargs["uid"],
+            "session_id": int(kwargs["session_id"]),
             "episode_uid": self.episode.uid,
             "step": int(kwargs["global_steps"]),
+            "min_policy_version": output.extra_fields["min_global_steps"],
+            "max_policy_version": output.extra_fields["max_global_steps"],
             "validation": validation,
             "ended_at": ended_at,
+            "frames": frames,
         }
         logger.warning("EPISODE_END %s", record)
         if not validation:  # to the tracker of the launch, which runs in the run's directory
@@ -195,6 +237,57 @@ class PearAgentLoop(ToolAgentLoop):
         except Exception as exc:
             logger.warning("trajectory dump failed: %r", exc)
 
+    def _write_frames(self, path: str, episode: dict[str, Any]) -> str:
+        """Writes the episode's frames file at ``path``, once and whole (one write of the finished zip, no temporary
+        file: on RapidFS a renamed file's old name comes back, a copy of it, seconds later): a zip of each frame
+        the model decided on, ``<turn>_<camera>.jpg`` (turn 0 the initial observation's), and episode.json: ``episode``
+        with ``turns``, each turn's cameras and their files in the order the model read them. Returns "saved", or
+        "failed" when the storage refused it (logged as FRAMES_WRITE_FAILED: a diagnostic never ends a healthy run).
+        Any error of building the file is the code's (a frame without its camera's label, one the encoder refuses as
+        PIL's OSError for an RGBA frame, observations that are not the turns'), which every episode would hit: it ends
+        the run (ProgressTracker.report_fault) and fails this episode. Called off the event loop."""
+        buffer, turns = io.BytesIO(), []
+        try:
+            # turn k answered the k-th observation: a turn added or an observation lost would pair frames and turns
+            # wrongly
+            assert len(self.observations) == len(self.turns), (
+                f"{len(self.observations)} observations for {len(self.turns)} turns"
+            )
+            with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as archive:  # the frames are compressed already
+                for turn, blocks in enumerate(self.observations):
+                    cameras, files = [], []
+                    for index, block in enumerate(blocks):
+                        if block["type"] != "image":
+                            continue
+                        label = blocks[index - 1] if index else None
+                        is_text = label is not None and label["type"] == "text"
+                        match = self.CAMERA_LABEL.fullmatch(label["text"]) if is_text else None
+                        if match is None:
+                            raise ValueError(
+                                f"turn {turn}'s frame {len(files)} follows no [camera] label but {label!r}"
+                            )
+                        cameras.append(match.group(1))
+                        files.append(f"{turn:03d}_{cameras[-1]}.{self.FRAME_SUFFIX}")
+                        frame = io.BytesIO()
+                        block["image"].save(frame, format=self.FRAME_FORMAT, **self.FRAME_OPTIONS)
+                        archive.writestr(files[-1], frame.getvalue())
+                    turns.append({"turn": turn, "cameras": cameras, "files": files})
+                archive.writestr("episode.json", json.dumps({**episode, "turns": turns}))
+        except Exception as exc:
+            fault = f"the frames file of episode {episode['episode_uid']} of {episode['env_class']} failed: {exc!r}"
+            ProgressTracker.report_fault(self.config.run_dir, fault)
+            raise
+
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as file:
+                file.write(buffer.getbuffer())
+        except OSError as exc:
+            logger.error("FRAMES_WRITE_FAILED episode_uid=%s path=%s: %r", episode["episode_uid"], path, exc)
+            return "failed"
+
+        return "saved"
+
     async def _handle_pending_state(self, agent_data: AgentData, sampling_params: dict[str, Any]) -> AgentState:
         """Opens the episode and builds the system and first user message from its initial observation."""
         if agent_data.messages:
@@ -206,7 +299,7 @@ class PearAgentLoop(ToolAgentLoop):
         content, result = await self.tool.open(self.episode)
         self.seen_state = result["state"]
 
-        agent_data.image_data = []
+        agent_data.image_data, self.observations = [], []  # the episode's observations begin with its initial one
         self._add_messages(
             agent_data,
             {"role": "system", "content": self.tool.system_prompt(result)},
@@ -327,7 +420,8 @@ class PearAgentLoop(ToolAgentLoop):
 
     def _log_turn(self, text: str) -> None:
         """Writes the turn the model just generated, its ``text``, as one JSON line in
-        $PEAR_LOG_DIR/turns_<host>-<pid>.jsonl: the episode's uid and env args, the turn and the text."""
+        $PEAR_LOG_DIR/turns_<host>-<pid>.jsonl: the episode's uid, env class, task and env args, the turn and the
+        text."""
         # the reasoning can be read while the episodes run; the val dump has it only at the end of a validation
         if os.environ.get("PEAR_LOG_TURNS") == "0":  # PEAR_LOG_TURNS='0' in the workers' environment turns it off
             return
@@ -336,6 +430,8 @@ class PearAgentLoop(ToolAgentLoop):
             record = {
                 "time": round(time.time(), 1),
                 "uid": self.episode.uid,
+                "env_class": self.tool.env_class.__name__,
+                "task": self.tool.env_class.task_name(self.episode.env_args),
                 "env": self.episode.env_args,
                 "turn": self.episode.num_chunks,
                 "text": text,
@@ -377,15 +473,15 @@ class PearAgentLoop(ToolAgentLoop):
 
         return AgentState.GENERATING
 
-    @staticmethod
-    def _add_messages(agent_data: AgentData, *messages: dict) -> None:
+    def _add_messages(self, agent_data: AgentData, *messages: dict) -> None:
         """Adds ``messages`` to the conversation with their images, which the replica and the trainer pair with the
-        messages' image tokens."""
+        messages' image tokens; an observation's content is kept for the frames file too."""
         # every message enters the conversation here: one added elsewhere would come without its images
         agent_data.messages.extend(messages)
 
         for message in messages:
-            if isinstance(message["content"], list):  # the system prompt is plain text
+            if isinstance(message["content"], list):  # an observation: the system prompt is plain text
                 agent_data.image_data.extend(
                     block["image"] for block in message["content"] if block.get("type") == "image"
                 )
+                self.observations.append(message["content"])

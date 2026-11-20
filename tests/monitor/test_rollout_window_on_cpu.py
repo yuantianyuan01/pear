@@ -11,7 +11,7 @@ ROLLOUT_N = 2  # the episodes of a prompt group
 ENV_CLASSES = [EnvClassSpec.of(LiberoEnv)]  # the run's tool config's
 
 
-def ended(uid: str, success: bool, end_reason: str = "env", task: str = "task_1") -> dict:
+def ended(uid: str, success: bool, end_reason: str = "env", task: str = "task_1", frames: str = "saved") -> dict:
     """An episode's record as PearAgentLoop.run reports it: its EPISODE_END record, its turns and actions none
     (test_behavior_on_cpu.py has their metrics)."""
     return {
@@ -28,6 +28,7 @@ def ended(uid: str, success: bool, end_reason: str = "env", task: str = "task_1"
         "step": 4,
         "validation": False,
         "ended_at": "2026-11-19T21:27:04.049000+08:00",
+        "frames": frames,
         "turn_coords": [],
         "moves": [],
     }
@@ -84,6 +85,14 @@ def test_a_window_counts_its_own_episodes_end_reasons_and_tasks():
     assert (first["finished"], first["success"]) == (4, 2)
     assert first["end_reason"] == {"env": 2, "parse": 1, "budget": 1}
     assert second["tasks"] == {"task_2": [1, 1], "task_1": [2, 0]}
+
+
+def test_a_window_counts_its_episodes_whose_frames_file_the_storage_refused():
+    # PearAgentLoop.run's "frames": saved, failed (FRAMES_WRITE_FAILED), or off without the frames files
+    records = [ended("a", True, frames="failed"), ended("a", False), ended("b", True, frames="off")]
+
+    assert window_stats(records, 0, ROLLOUT_N, {}, ENV_CLASSES)["frames_write_failures"] == 1
+    assert [window["frames_write_failures"] for window in windows()] == [0, 0, 0]
 
 
 def test_a_window_without_an_episode_or_a_complete_group():
@@ -196,6 +205,7 @@ def by_definition(records: list[dict], window_start: int, rollout_n: int, prior_
         "one": sum(1 for group in judged if all(group)),
         "avg_at_n": sum(sum(group) / rollout_n for group in judged) / len(judged) if judged else None,
         "end_reason": dict(collections.Counter(record["end_reason"] for record in window)),
+        "frames_write_failures": sum(1 for record in window if record["frames"] == "failed"),
         "tasks": tasks,
         # of episodes without a turn: the counts of the run's env class alone
         "behavior": {"rollout/grounding/by_env/LiberoEnv/turns": 0, "rollout/move/by_env/LiberoEnv/actions": 0},
@@ -209,7 +219,13 @@ def test_windows_closed_one_after_another_count_as_the_definition_over_every_rec
     draws = random.Random(seed)
     rollout_n = draws.choice([1, 2, 3])
     records = [
-        ended(f"group {group}", draws.random() < 0.5, draws.choice(["env", "parse", "budget"]), f"task_{group % 3}")
+        ended(
+            f"group {group}",
+            draws.random() < 0.5,
+            draws.choice(["env", "parse", "budget"]),
+            f"task_{group % 3}",
+            draws.choice(["saved", "failed", "off"]),
+        )
         for group in range(30)
         for _ in range(draws.randint(1, rollout_n + 2))
     ]

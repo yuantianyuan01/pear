@@ -20,7 +20,7 @@ class RolloutWindows:
     episode alone. The sessions that a group restored from a checkpoint had stored (``restore``) come first, ended in
     an earlier launch, and count as no window's episodes."""
 
-    RECORD_KEYS = ("uid", "success", "end_reason", "task")  # what the window keeps of a record
+    RECORD_KEYS = ("uid", "success", "end_reason", "task", "frames")  # what the window keeps of a record
 
     def __init__(self, rollout_n: int, env_classes: Sequence[EnvClassSpec]) -> None:
         self.rollout_n = rollout_n
@@ -44,7 +44,8 @@ class RolloutWindows:
         self.window.append({key: record[key] for key in self.RECORD_KEYS})
 
     def stats(self) -> dict[str, Any]:
-        """The open window's episodes, their successes, end reasons and per-task counts ``[episodes, successes]``; and
+        """The open window's episodes, their successes, end reasons and per-task counts ``[episodes, successes]``, those
+        whose frames file the storage refused (PearAgentLoop._write_frames); and
         the groups its episodes completed: those judged, those kept (mixed outcomes: what the DAPO filter keeps), those
         never or always solved and their mean pass rate (avg@n, None without a judged group); and its episodes'
         grounding and movement, as the metrics they are logged as (BehaviorWindow.metrics)."""
@@ -81,6 +82,7 @@ class RolloutWindows:
             # avg@n: the mean pass rate over every judged group, the rejected all-zero and all-one ones included
             "avg_at_n": sum(sum(group) / self.rollout_n for group in judged) / len(judged) if judged else None,
             "end_reason": dict(collections.Counter(record["end_reason"] for record in self.window)),
+            "frames_write_failures": sum(1 for record in self.window if record["frames"] == "failed"),
             "tasks": tasks,
             "behavior": self.behavior.metrics(),
         }

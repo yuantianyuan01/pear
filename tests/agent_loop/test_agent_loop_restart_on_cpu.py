@@ -19,7 +19,9 @@ RESPONSE_LENGTH = 256_000  # the run's response tokens, the trajectory's budget 
 # with PearAgentLoopManager's mark of a validation's dispatch
 ROW = {"uid": "the row's prompt group", "global_steps": 3, "session_id": 0, "validation": False}
 # the run's config as the loop reads it: no trajectory dump
-CONFIG = OmegaConf.create({"run_dir": "/nowhere", "trajectory_dump": {"group_fraction": 0.0}})
+CONFIG = OmegaConf.create(
+    {"run_dir": "/nowhere", "trajectory_dump": {"group_fraction": 0.0}, "episode_frames": {"save": False}}
+)
 
 
 class RecordingTool:
@@ -54,7 +56,7 @@ class RestartHarness:
             if failure is not None:
                 raise failure
             loop.end_reason = EndReason.ENV  # a run that ends has ended its episode
-            return types.SimpleNamespace(reward_score=None, extra_fields={})
+            return types.SimpleNamespace(reward_score=None, extra_fields={"min_global_steps": 3, "max_global_steps": 3})
 
         monkeypatch.setattr(ToolAgentLoop, "run", base_run)
         # the progress tracker is a Ray actor: a report from here would start a Ray cluster in the test's process

@@ -126,7 +126,13 @@ class DumpHarness:
         self.texts = list(texts)
 
         self.loop = object.__new__(PearAgentLoop)
-        self.loop.config = OmegaConf.create({"run_dir": str(run_dir), "trajectory_dump": {"group_fraction": fraction}})
+        self.loop.config = OmegaConf.create(
+            {
+                "run_dir": str(run_dir),
+                "trajectory_dump": {"group_fraction": fraction},
+                "episode_frames": {"save": False},
+            }
+        )
         self.loop.tools = {ENV_CLASS: tool}
         self.loop.response_length = 100_000
         self.loop.tokenizer = types.SimpleNamespace(decode=decoded)

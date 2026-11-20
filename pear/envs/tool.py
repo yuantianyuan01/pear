@@ -89,15 +89,19 @@ class EnvironmentTool(BaseTool):
         await self.client.close(episode.uid)
 
     def _log_call(self, episode: Episode, steps_before: int, action: Any, result: EnvResult, duration_s: float) -> None:
-        """Writes one JSON line per call in log_dir/actions_<host>-<pid>.jsonl: the episode's uid and env args, the
-        native actions before the call, the action, what it did and how long the call took (the wait for its simulator
-        included)."""
+        """Writes one JSON line per call in log_dir/actions_<host>-<pid>.jsonl: the episode's uid, env class, task and
+        env args, the native actions before the call, the action, what it did and how long the call took (the wait for
+        its simulator included); an open's (``action`` None) adds its simulator process's host, CPU and OpenBLAS kernels
+        (sim_host, cpu_model, openblas_cores: pear.sim.env.simulator_facts)."""
         # the episodes can be read while they run; the val dump comes only at the end of a validation. The uid tells
-        # apart the calls of a task's concurrent episodes (the val dump's extra_fields.episode.uid)
+        # apart the calls of a task's concurrent episodes (the val dump's extra_fields.episode.uid); the env class and
+        # the task tell the families of a run of several apart (a reader lists and replays an episode by them)
         record = {
             "time": round(time.time(), 1),
             "seconds": round(duration_s, 2),
             "uid": episode.uid,
+            "env_class": self.env_class.__name__,
+            "task": self.env_class.task_name(episode.env_args),
             "env": episode.env_args,
             "steps_before": steps_before,
             "action": action,
@@ -108,6 +112,8 @@ class EnvironmentTool(BaseTool):
             "state": result["state"],
             **{key: result[key] for key in self.env_class.LOG_KEYS},
         }
+        if action is None:  # by which a replay of the episode (the dashboard's) runs the kernels its simulator ran
+            record.update(result["simulator"])
 
         append_line(self.log_path, json.dumps(record))
 

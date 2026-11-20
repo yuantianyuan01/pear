@@ -25,3 +25,5 @@ class EnvResult(TypedDict):
     executed: int  # how many native actions the call carried out
     outcome: str | None  # how the action ended, in the family's words; None without an action
     instruction: str  # the episode's task
+    # an episode's open adds "simulator": its simulator process's host, CPU and OpenBLAS kernels
+    # (pear.sim.env.simulator_facts; no key here: NotRequired is no part of the simulators' Python 3.10)

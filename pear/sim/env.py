@@ -1,17 +1,69 @@
 from __future__ import annotations
 
+import ctypes
+import functools
 import json
+import os
+import socket
+import subprocess
 import traceback
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
 from multiprocessing.connection import Connection
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pear.sim.schemas import EnvResult, ServerContext
 
 if TYPE_CHECKING:  # an annotation only: its module imports this one
     from pear.sim.process import SimulatorProcess
+
+# the function that names the kernel an OpenBLAS runs, by its build: numpy 1.x's (libopenblas64_, ILP64), an LP64 one,
+# numpy 2.x's (libscipy_openblas64_) and scipy's (libscipy_openblas, the copy robosuite's numba OSC calls through
+# scipy.linalg.cython_blas); each library exports one of them
+OPENBLAS_CORENAME_FUNCTIONS = (
+    "openblas_get_corename64_",
+    "openblas_get_corename",
+    "scipy_openblas_get_corename64_",
+    "scipy_openblas_get_corename",
+)
+
+
+@functools.cache
+def simulator_facts() -> dict[str, Any]:
+    """Returns the facts of this simulator process that every episode's open carries back (its result's ``simulator``,
+    which the call log writes, by which a replay runs the same kernels): the host it runs on (``sim_host``), its CPU
+    (``cpu_model``) and the kernel OpenBLAS runs in it (``openblas_cores``), numpy's and scipy's, each asked of the
+    library the process loaded. Read once per process, at its first open: a family's simulator loads its packages
+    lazily (one loads scipy's OpenBLAS only as its controller first runs, in the open's reset), so a read at the
+    process's start would miss them. scipy's is None in a process that never loaded it (a family whose simulator does
+    not use scipy's BLAS); numpy's must be loaded (numpy is imported here) and raises if it is not numpy.libs' own."""
+    import numpy  # noqa: F401  (its OpenBLAS, loaded with it)
+
+    maps = Path("/proc/self/maps").read_text().splitlines()
+    libraries = {Path(line.split()[-1]) for line in maps if "openblas" in line}
+    cores: dict[str, str | None] = {}
+    for package in ("numpy", "scipy"):
+        loaded = [path for path in libraries if path.parent.name == f"{package}.libs"]
+        if not loaded:
+            cores[package] = None
+            continue
+        [path] = loaded
+        library = ctypes.CDLL(str(path))  # the loaded library's handle: a library loaded already is not loaded again
+        [name] = [name for name in OPENBLAS_CORENAME_FUNCTIONS if hasattr(library, name)]
+        corename = getattr(library, name)
+        corename.restype = ctypes.c_char_p
+        cores[package] = corename().decode()
+    if cores["numpy"] is None:
+        raise RuntimeError(f"numpy's OpenBLAS (numpy.libs) is not loaded in the simulator process: {sorted(libraries)}")
+
+    lscpu = subprocess.run(
+        ["lscpu"], capture_output=True, text=True, check=True, env={**os.environ, "LC_ALL": "C"}
+    ).stdout
+    cpu_model = [line.partition(":")[2].strip() for line in lscpu.splitlines() if line.startswith("Model name:")][0]
+
+    return {"sim_host": socket.gethostname(), "cpu_model": cpu_model, "openblas_cores": cores}
 
 
 class BaseEnv(ABC):
@@ -103,6 +155,8 @@ class StatelessEnv(BaseEnv):
                 if args_key not in env_by_args:
                     env_by_args[args_key] = cls(**request["env_args"])
                 reply = env_by_args[args_key].rollout(request["history"], request["action"])
+                if request["action"] is None:  # an episode's open: with the facts of the process that simulates it
+                    reply["simulator"] = simulator_facts()
             except Exception:  # reported to the client: the trajectory fails with it
                 reply = {"error": traceback.format_exc()}
 
@@ -155,8 +209,8 @@ class StatefulEnv(BaseEnv):
                         reply = env.step(request["action"])
                     else:  # open or warm up
                         env = cls(**request["env_args"])
-                        result = env.open()
-                        reply = result if request["op"] == cls.OPEN_OP else {}
+                        result = env.open()  # an open's reply: with the facts of the process that simulates it
+                        reply = {**result, "simulator": simulator_facts()} if request["op"] == cls.OPEN_OP else {}
                 except EpisodeLost:  # the env cannot go on: the process ends, and its episode is lost
                     break
                 except Exception:  # reported to the client, whose trajectory fails with it

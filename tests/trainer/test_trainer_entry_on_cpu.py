@@ -73,6 +73,7 @@ EVERY_RUN_OVERRIDES = [
     "+run_dir='???'",
     "+run_sizes={sessions_per_replica: null, seqs_per_session: 2, seqs_per_agent_worker: 8}",
     "+trajectory_dump={group_fraction: 0.0}",
+    "+episode_frames={save: false}",
     "+ray_kwargs.ray_init.runtime_env.env_vars.WANDB_DIR=${run_dir}",
     "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_LOG_DIR=${run_dir}/sim",
     "+ray_kwargs.ray_init.runtime_env.env_vars.TENSORBOARD_DIR=${run_dir}/tensorboard",

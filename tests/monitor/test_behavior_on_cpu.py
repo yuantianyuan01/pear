@@ -79,6 +79,7 @@ def ended(
         "success": success,
         "end_reason": "env",
         "task": "task_1",
+        "frames": "saved",
         "num_chunks": len(calls),
         "turn_coords": [turn_coords(text, "</think>") for text in texts],
         "moves": [move(*call) for call in calls],

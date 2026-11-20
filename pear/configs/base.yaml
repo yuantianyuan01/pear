@@ -20,6 +20,18 @@ trajectory_dump:
   # the share of the training's prompt groups dumped, every trajectory of a group, chosen by a hash of its uid; above 0
   # every validation episode is dumped too. 0: none
   group_fraction: 0.0
+# Every episode's camera frames, training's and validation's: the observations the model decided on, turn by turn from
+# the initial one, each frame with its camera's name. One file per episode, written once as the episode ends (off the
+# agent loop's event loop): <run_dir>/frames/<UTC hour of its end>/<episode uid>.zip, its frames and an episode.json
+# (pear/agent_loop/agent_loop.py). A trajectory restarted mid-way keeps only its last episode's. A file the storage
+# refuses is logged (FRAMES_WRITE_FAILED) and counted (rollout/frames_write_failures); the episode goes on. A file
+# that cannot be built (the code's error: a frame the encoder refuses, one without its camera's label) ends the run.
+# The frames are JPEG at quality 90 without chroma subsampling (PSNR 43.7 dB on average, 40.2 at worst), 46 KiB per
+# 512 x 512 frame of the stage-1 recipe's simulator: ~1.7 MiB per episode of 19 turns and ~3.1 GB per step of 1700
+# episodes. Lossless would take 9-16 GB per step (WebP 142-169 KiB a frame, PNG 214-245 KiB: rendered textures hardly
+# compress)
+episode_frames:
+  save: false
 
 algorithm:
   adv_estimator: grpo  # a sample's advantage within its group: no critic

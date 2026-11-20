@@ -261,6 +261,7 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
                 "turn_coords": [3, 0],
                 "moves": [moved],
                 "env_class": "LiberoEnv",
+                "frames": "saved",
             }
             for uid, success, end_reason in step_episodes
         ]
@@ -322,6 +323,7 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
         "rollout/end_reason/env": 2,
         "rollout/end_reason/parse": 0,
         "rollout/end_reason/budget": 0,
+        "rollout/frames_write_failures": 0,  # every frames file written
         # both successes: no failure's keys
         "rollout/grounding/coord_turn_frac": 0.5,
         "rollout/grounding/coords_per_turn": 1.5,
@@ -376,7 +378,16 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
             data["rollout/kept_groups"],
             data["rollout/all_fail_groups"],
             data["rollout/all_pass_groups"],
-        ) == (stats["finished"], stats["success"], stats["judged"], stats["accept_groups"], stats["zero"], stats["one"])
+            data["rollout/frames_write_failures"],
+        ) == (
+            stats["finished"],
+            stats["success"],
+            stats["judged"],
+            stats["accept_groups"],
+            stats["zero"],
+            stats["one"],
+            stats["frames_write_failures"],
+        )
         assert ("rollout/success_rate" in data) == (stats["finished"] > 0)
         behavior = {
             key: value for key, value in data.items() if key.startswith(("rollout/grounding/", "rollout/move/"))

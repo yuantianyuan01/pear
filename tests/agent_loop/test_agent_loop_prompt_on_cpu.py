@@ -21,7 +21,9 @@ OBSERVATION = "the first frames"  # the initial observation, the first user turn
 # with PearAgentLoopManager's mark of a validation's dispatch
 ROW = {"uid": "the row's prompt group", "global_steps": 3, "session_id": 0, "validation": False}
 # the run's config as the loop reads it: no trajectory dump
-CONFIG = OmegaConf.create({"run_dir": "/nowhere", "trajectory_dump": {"group_fraction": 0.0}})
+CONFIG = OmegaConf.create(
+    {"run_dir": "/nowhere", "trajectory_dump": {"group_fraction": 0.0}, "episode_frames": {"save": False}}
+)
 
 
 class OpeningTool:
@@ -106,6 +108,8 @@ class PromptHarness:
 
         async def generate(agent_data, sampling_params):
             self.prompts.append(template.decode(agent_data.prompt_ids))
+            # the replicas' weights, as verl's server stamps every generation's
+            agent_data.extra_fields.update(min_global_steps=3, max_global_steps=3)
             self.loop.end_reason = EndReason.BUDGET  # the loop ends no episode without the reason its record names
             return AgentState.TERMINATED
 

@@ -27,6 +27,12 @@ ENV_ARGS = {
     "task_name": "stack_bowls",
     "task": "BananaInBowlTask",
 }
+# what an open's result carries of its simulator process (pear.sim.env.simulator_facts)
+SIMULATOR = {
+    "sim_host": "sim-node-3",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8558P",
+    "openblas_cores": {"numpy": "Prescott", "scipy": "Katmai"},
+}
 
 
 class FakeClient:
@@ -40,7 +46,7 @@ class FakeClient:
 
     async def open(self, uid: str, env_args: dict):
         self.calls.append("open")
-        return self._result(None)
+        return {**self._result(None), "simulator": SIMULATOR}
 
     async def step(self, uid: str, action):
         self.calls.append("step")
@@ -119,8 +125,17 @@ def test_a_trajectory_s_answers_open_and_step_its_episode(env_class, tmp_path):
         (2, 2, True),
     ]
     assert all(record["env"] == ENV_ARGS and set(env_class.LOG_KEYS) <= set(record) for record in records)
+    # its family and task, which tell the families of a run of several apart
+    assert {(record["env_class"], record["task"]) for record in records} == {
+        (env_class.__name__, env_class.task_name(ENV_ARGS))
+    }
     # every call carries its episode's uid, which tells a task's concurrent episodes apart (the val dump's episode uid)
     assert {record["uid"] for record in records} == {harness.episode.uid}
+    # the open's names its simulator process's host, CPU and OpenBLAS kernels, by which a replay runs the same kernels
+    assert [{key: record.get(key) for key in SIMULATOR} for record in records] == [
+        SIMULATOR,
+        *[dict.fromkeys(SIMULATOR)] * 2,
+    ]
 
 
 @pytest.mark.parametrize("env_class", ENVS)

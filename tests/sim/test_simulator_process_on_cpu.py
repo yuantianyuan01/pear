@@ -1,6 +1,7 @@
 import importlib
 import pickle
 import platform
+import socket
 import sys
 from pathlib import Path
 
@@ -14,6 +15,9 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="a process dies 
 START_TIMEOUT_S = ROLLOUT_TIMEOUT_S = 60.0  # a child imports Python and pear in seconds
 # OpenBLAS's generic kernel of each architecture, which every simulator process of a host of it runs
 GENERIC_CORETYPE = {"x86_64": "Prescott", "aarch64": "ARMV8"}
+# the kernel an OpenBLAS names as it runs the pinned one: a build without Prescott's own kernel (numpy 2.x's) runs
+# Katmai's, of the same class (no AVX)
+PINNED_CORENAMES = {"x86_64": {"Prescott", "Katmai"}, "aarch64": {"ARMV8"}}
 # The process's env class: a family whose own entries of the path name another pear ahead of its module's directory, and
 # whose processes work in a directory without one; a call returns the file its process imported pear's contract from.
 ENV = r"""
@@ -122,3 +126,9 @@ def test_a_process_imports_pear_from_the_tree_of_its_starter(env_class, tmp_path
     assert Path(reply["contract_file"]) == REPO / "pear" / "sim" / "env.py"
     # its environment pins OpenBLAS's kernel of this host's architecture, which its family's setup did not set
     assert reply["openblas_coretype"] == GENERIC_CORETYPE[platform.machine()]
+    # the open's reply names the kernel its numpy's OpenBLAS runs, read from the library the process loaded: the pinned
+    # one; scipy's is None in a process that never loaded scipy's OpenBLAS. The host is the simulator process's
+    simulator = reply["simulator"]
+    assert simulator["openblas_cores"]["numpy"] in PINNED_CORENAMES[platform.machine()]
+    assert simulator["openblas_cores"]["scipy"] is None
+    assert simulator["sim_host"] == socket.gethostname() and simulator["cpu_model"]

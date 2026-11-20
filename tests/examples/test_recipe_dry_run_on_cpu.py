@@ -305,6 +305,12 @@ def test_stage_1_with_another_tool_config_and_the_default_validation_episodes_is
     )
 
 
+def test_stage_1_saves_no_frames_with_its_variable_off(tmp_path):
+    launch = RecipeDryRun(REPO, tmp_path).run(STAGE_1, "gb300", {"SAVE_FRAMES": "false"})
+
+    assert ComposedConfig(launch.composed_config).value("episode_frames.save") is False
+
+
 def test_stage_1_without_its_validation_and_dump_variables_runs_as_before(tmp_path):
     dry_run = RecipeDryRun(REPO, tmp_path)
 
@@ -316,3 +322,5 @@ def test_stage_1_without_its_validation_and_dump_variables_runs_as_before(tmp_pa
     assert composed.value(TOOL_CONFIG_KEY) == str(dry_run.tree / "pear/envs/libero/configs/tool_config.yaml")
     assert (composed.value("trainer.test_freq"), composed.value("trainer.val_before_train")) == (-1, False)
     assert composed.value("trajectory_dump.group_fraction") == 0.0
+    # every episode's frames, saved by default (SAVE_FRAMES)
+    assert composed.value("episode_frames.save") is True

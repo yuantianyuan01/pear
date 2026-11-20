@@ -38,6 +38,9 @@ VAL_BEFORE_TRAIN=${VAL_BEFORE_TRAIN:-false}
 # the share of the prompt groups whose episodes are written whole, a JSON line each, to RUN/trajectories; above 0 every
 # validation episode is written too (0: none)
 DUMP_FRACTION=${DUMP_FRACTION:-0}
+# every episode's camera frames as the model saw them turn by turn, training's and validation's, one file per episode
+# in RUN/frames/<UTC hour>/<episode uid>.zip (JPEG q90: ~1.7 MiB per LIBERO episode, ~3 GB per step); false: none
+SAVE_FRAMES=${SAVE_FRAMES:-true}
 # upper bounds: a run ends when you stop it
 STEPS=${STEPS:-1000}
 EPOCHS=${EPOCHS:-100}
@@ -106,6 +109,7 @@ TRAINER_ARGS=(
   trainer.test_freq="$TEST_FREQ"
   trainer.val_before_train="$VAL_BEFORE_TRAIN"
   trajectory_dump.group_fraction="$DUMP_FRACTION"
+  episode_frames.save="$SAVE_FRAMES"
   trainer.total_training_steps="$STEPS"
   trainer.total_epochs="$EPOCHS"
   trainer.logger="$LOGGER"

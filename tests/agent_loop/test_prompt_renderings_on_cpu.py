@@ -21,6 +21,16 @@ RENDERINGS = Path(__file__).with_name("prompt_renderings")  # the stored first p
 UPDATE_VARIABLE = "PEAR_UPDATE_PROMPT_RENDERINGS"
 INSTRUCTION = "put the black bowl on the plate"  # the task of the simulator's first answer
 FRAME_SIZE = (8, 8)  # of the first answer's frames: a rendering shows a frame as its block's header alone
+# the episode's env args, with what every family's task name reads (its call log names the task); the first answer and
+# so the rendering do not depend on them
+ENV_ARGS = {
+    "suite": "libero_goal",
+    "task_id": 3,
+    "category": "camera",
+    "perturbation": "lan",
+    "task_name": "stack_bowls",
+    "task": "BananaInBowlTask",
+}
 # the one family whose facts depend on the first answer: an episode under a perturbed camera gets other words
 PERTURBED_CAMERA_FAMILY = "libero_plus"
 # a rendering's name, its family and whether its episode's camera is the one the family's facts describe
@@ -52,6 +62,12 @@ class FirstObservationClient:
             "standard_camera": self.standard_camera,
             # what the family's call log records besides the protocol's keys
             **dict.fromkeys(self.env_class.LOG_KEYS),
+            # what an open's result carries of its simulator process (pear.sim.env.simulator_facts)
+            "simulator": {
+                "sim_host": "sim",
+                "cpu_model": "cpu",
+                "openblas_cores": {"numpy": "Prescott", "scipy": None},
+            },
         }
 
 
@@ -75,7 +91,7 @@ class FirstPrompt:
         self.loop = object.__new__(PearAgentLoop)
         self.loop.tool = EnvironmentTool({"env_class": env_class_path, "log_dir": str(tmp_path)})
         self.loop.tools = {self.loop.tool.name: self.loop.tool}
-        self.loop.episode = Episode({})
+        self.loop.episode = Episode(ENV_ARGS)
         self.loop.tokenizer = types.SimpleNamespace(decode=lambda token_ids: "")
 
         asyncio.run(self.open())
