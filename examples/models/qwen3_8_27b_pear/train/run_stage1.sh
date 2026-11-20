@@ -4,8 +4,8 @@
 # trainer machines, standalone vLLM replicas (verl's separate_async with hybrid_engine=False) and the simulators on
 # the rollout machines. Run it on the Ray head of a cluster started with scripts/start_ray_node.sh
 # (examples/README.md). Extra arguments are Hydra overrides; an existing RUN resumes from RUN/ckpt:
-#   WORK_DIR=<work dir> GPU=<gb300 | h100> TRAINER_NNODES=<trainer machines> ROLLOUT_NNODES=<rollout machines> \
-#     RUN=<run dir> bash examples/models/qwen3_8_27b_pear/train/run_stage1.sh
+#   WORK_DIR=<work dir> GPU=<gb300 | h100 | b200 | b200_colocated> TRAINER_NNODES=<trainer machines> \
+#     ROLLOUT_NNODES=<rollout machines> RUN=<run dir> bash examples/models/qwen3_8_27b_pear/train/run_stage1.sh
 set -euo pipefail
 
 # resolved: the simulator machines' containers mount the repository at its resolved path
@@ -14,7 +14,7 @@ cd "$ROOT"
 
 # ---- user-adjustable ----
 WORK_DIR=${WORK_DIR:?the directory scripts/install.sh built}
-GPU=${GPU:?gb300 | h100}
+GPU=${GPU:?gb300 | h100 | b200 | b200_colocated}
 RUN=${RUN:?the run directory}
 TRAINER_NNODES=${TRAINER_NNODES:?the machines started as trainer}
 ROLLOUT_NNODES=${ROLLOUT_NNODES:?the machines started as rollout}

@@ -72,11 +72,51 @@ configure_h100() {
   TQ_NODE_RESOURCE=trainer
 }
 
+# 8 x B200 180GB per machine, split in two halves of 4 GPUs (scripts/start_ray_node.sh trainer_rollout): the GB300
+# layout on a half (two TP2 replicas, the actor as FSDP 4 x Ulysses SP 4 with FlashAttention-4) at one maximum-length
+# trajectory per SP group. Measured on one fixed batch: no activation offload and attention retention on run 3.7% faster
+# than the offload without retention at 139/148 GB of the 178 (a larger TOK_PER_GPU: 57344 near the limit, 69632 OOM).
+configure_b200() {
+  GPUS_PER_NODE=4
+  TP=${TP:-2}
+  TRTLLM_ARGS=("+actor_rollout_ref.rollout.engine_kwargs.vllm.attention_config={use_trtllm_attention: true}")
+  LMCACHE_ARGS=("+actor_rollout_ref.rollout.custom.lmcache={enable: false}")
+  SP=4
+  FSDP_SIZE=4
+  ATTN_IMPL=flash_attention_4
+  RETAIN_ATTN=true
+  TOK_PER_GPU=$(((MAX_MODEL_LEN + SP - 1) / SP))
+  ACTIVATION_OFFLOAD_ARGS=()
+  TQ_NODE_RESOURCE=rollout
+}
+
+# 8 x B200 180GB per machine, every GPU both generating and training (scripts/start_ray_node.sh colocated, verl's
+# colocate_async): four TP2 replicas on the actor's GPUs (hybrid replicas), the actor as FSDP 8 x Ulysses SP 4. A step's
+# sample aborts the replicas' requests and releases their KV cache alone; their weights and the rollout kernels' state
+# stay on the GPUs, and the update's weights go into them in place. With the AdamW moments on the host (as on the other
+# layouts) an update peaks at 156 of the 178 GiB beside the replicas' weights (178 with them on the GPU: an OOM now and
+# then), and a replica takes as much of its GPU as a standalone one: a KV cache of 3.78M tokens.
+configure_b200_colocated() {
+  configure_b200
+  GPUS_PER_NODE=8
+  FSDP_SIZE=8
+  COLOCATE_ARGS=(
+    actor_rollout_ref.hybrid_engine=true
+    trainer.v1.trainer_mode=colocate_async
+    actor_rollout_ref.rollout.enable_sleep_mode=true
+    actor_rollout_ref.rollout.gpu_memory_utilization=0.85
+  )
+}
+
+# no colocated replicas unless the GPU's layout says otherwise
+COLOCATE_ARGS=()
 case "$GPU" in
   gb300) configure_gb300 ;;
   h100) configure_h100 ;;
+  b200) configure_b200 ;;
+  b200_colocated) configure_b200_colocated ;;
   *)
-    echo "unknown GPU $GPU (gb300 | h100)"
+    echo "unknown GPU $GPU (gb300 | h100 | b200 | b200_colocated)"
     exit 1
     ;;
 esac
@@ -96,6 +136,7 @@ MODEL_ROLLOUT_ARGS=(
   actor_rollout_ref.rollout.tensor_model_parallel_size="$TP"
   "${TRTLLM_ARGS[@]}"
   "${LMCACHE_ARGS[@]}"
+  "${COLOCATE_ARGS[@]}"
   # what a replica's engine takes of its GPUs: the weight sync's receiver (its NCCL buffers, 2 x the bucket, and
   # its merge buffer for the largest tensor) and the LMCache sidecar's CUDA context must fit in the rest
   actor_rollout_ref.rollout.standalone_gpu_memory_utilization=0.85

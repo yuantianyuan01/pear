@@ -11,7 +11,9 @@ from tensordict import TensorDict
 from pear.envs.tool import EnvironmentTool
 from pear.trainer.replay_buffer import PearReplayBuffer
 from pear.utils.logging_utils import get_logger
-from verl.trainer.ppo.v1 import get_trainer_cls
+from verl.trainer.ppo.v1 import PPOTrainer, get_trainer_cls
+from verl.trainer.ppo.v1.trainer_base import marked_timer
+from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
 from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
 from verl.utils import tensordict_utils as tu
 from verl.workers.rollout.llm_server import LLMServerManager
@@ -117,12 +119,12 @@ class SessionCapMixin:
         return True
 
 
-class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
-    """verl's separate-async trainer under session caps: the replay buffer refills the rollout by the room the caps
-    leave, and a resumed run finishes the prompt groups that were in flight at its checkpoint."""
+class PearTrainerMixin(SessionCapMixin):
+    """What PEAR's trainers do on top of a verl trainer of a mode: the replay buffer refills the rollout by the room the
+    session caps leave, and a resumed run finishes the prompt groups that were in flight at its checkpoint."""
 
     # verl's in-flight statuses and the one of a restored group still waiting for room under the session cap
-    INFLIGHT_PROMPT_STATUSES = (*PPOTrainerSeparateAsync.INFLIGHT_PROMPT_STATUSES, PearReplayBuffer.QUEUED_STATUS)
+    INFLIGHT_PROMPT_STATUSES = (*PPOTrainer.INFLIGHT_PROMPT_STATUSES, PearReplayBuffer.QUEUED_STATUS)
 
     def __init__(self, config: DictConfig) -> None:
         # trainer.v1.trainer_mode names the verl trainer whose config a run reads: the one this trainer extends
@@ -136,25 +138,6 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
         super().__init__(config)
         # restored in-flight prompt groups the refill sends first, under the session cap
         self._reissue_queue: list[RestoredGroup] = []
-
-    def _setup(self) -> None:
-        # next to hybrid replicas the standalone ranks follow theirs, which the training worker group sets
-        if self._enable_hybrid_replicas:
-            super()._setup()
-            return
-
-        # without them the standalone servers start while the training engines initialize (on nodes of another role)
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            self._standalone_server_manager_future = executor.submit(
-                LLMServerManager.create, config=self._standalone_config(), start_rank=0
-            )
-            super()._setup()
-
-    def _create_standalone_server_manager(self) -> LLMServerManager:
-        if self._enable_hybrid_replicas:
-            return super()._create_standalone_server_manager()
-
-        return self._standalone_server_manager_future.result()
 
     def _reissue_prompt_groups(self, inflight_uids: list[str], items: dict[str, dict], partition_id: str) -> int:
         """Run the sessions that checkpointed in-flight prompt groups had not stored, under the session cap when one is
@@ -311,3 +294,79 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
             tags = [{"is_prompt": True, "status": "pending", "global_steps": dispatch_step} for _ in uids]
             tq.kv_batch_put(keys=uids, partition_id=partition_id, tags=tags)
             self.agent_loop_manager.generate_sequences(batch)
+
+
+class PearTrainer(PearTrainerMixin, PPOTrainerSeparateAsync):
+    """verl's separate-async trainer under session caps: the actor on the trainer machines, standalone replicas on the
+    rollout machines."""
+
+    def _setup(self) -> None:
+        # next to hybrid replicas the standalone ranks follow theirs, which the training worker group sets
+        if self._enable_hybrid_replicas:
+            super()._setup()
+            return
+
+        # without them the standalone servers start while the training engines initialize (on nodes of another role)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            self._standalone_server_manager_future = executor.submit(
+                LLMServerManager.create, config=self._standalone_config(), start_rank=0
+            )
+            super()._setup()
+
+    def _create_standalone_server_manager(self) -> LLMServerManager:
+        if self._enable_hybrid_replicas:
+            return super()._create_standalone_server_manager()
+
+        return self._standalone_server_manager_future.result()
+
+
+class PearColocateTrainer(PearTrainerMixin, PPOTrainerColocateAsync):
+    """verl's colocate-async trainer under session caps: the replicas generate on the actor's GPUs (hybrid replicas)
+    until a batch is ready, then lend the memory of their KV cache to the actor's update and take its weights in place.
+    Its phases are timed and logged as the trainer's own (verl's trainer_base.marked_timer).
+
+    A sleep, verl's way to free a colocated replica, would discard the rollout kernels' device state with the weights
+    (pear/rollout/config.py): the replicas keep their weights, that state and their CUDA graphs on the GPUs and release
+    their KV cache alone."""
+
+    def __init__(self, config: DictConfig) -> None:
+        rollout = config.actor_rollout_ref.rollout
+        if not config.actor_rollout_ref.hybrid_engine or rollout.free_cache_engine or not rollout.enable_sleep_mode:
+            raise ValueError(
+                "trainer.v1.trainer_mode=colocate_async runs the replicas on the actor's GPUs "
+                "(actor_rollout_ref.hybrid_engine=true) and releases their KV cache alone, through vLLM's CuMem "
+                "allocator (rollout.enable_sleep_mode=true, rollout.free_cache_engine=false)"
+            )
+
+        super().__init__(config)
+
+    def _load_checkpoint(self) -> None:
+        # a resumed run loads the actor's state here, beside the replicas' KV cache (with its AdamW moments on the GPUs
+        # these alone fill them; a fresh run's appear in its first update, with the KV cache released): the load runs
+        # with the KV cache released too, and the init's sync (on_init_end) gives it back
+        self.checkpoint_manager.abort_replicas()
+        self.checkpoint_manager.release_kv_cache_replicas()
+        super()._load_checkpoint()
+
+    def on_init_end(self) -> None:
+        super().on_init_end()
+        self.checkpoint_manager.resume_kv_cache_replicas()
+        self.checkpoint_manager.resume_generation_replicas()
+
+    def on_sample_end(self) -> None:
+        # partial rollout: the interrupted requests wait at the replicas' gates and resume on the new weights
+        with marked_timer("abort_generation", self.timing_raw, color="red"):
+            self.checkpoint_manager.abort_replicas()
+        with marked_timer("release_kv_cache", self.timing_raw, color="red"):
+            self.checkpoint_manager.release_kv_cache_replicas()
+        if self.curr_step_profile:
+            self._stop_rollout_profiling()
+
+    def on_step_end(self) -> None:
+        # into the replicas' weights in place, from each GPU's actor rank to its replica rank over CUDA IPC
+        with marked_timer("update_weights", self.timing_raw, color="red"):
+            self.checkpoint_manager.update_weights(self.global_steps)
+        with marked_timer("resume_kv_cache", self.timing_raw, color="red"):
+            self.checkpoint_manager.resume_kv_cache_replicas()
+        with marked_timer("resume_generation", self.timing_raw, color="red"):
+            self.checkpoint_manager.resume_generation_replicas()

@@ -5,6 +5,8 @@
 #   bash scripts/start_ray_node.sh trainer                   # the first machine: a trainer machine and the Ray head
 #   bash scripts/start_ray_node.sh trainer <head ip>:6379    # the other trainer machines
 #   bash scripts/start_ray_node.sh rollout <head ip>:6379    # the vLLM replicas and LIBERO's simulators
+#   bash scripts/start_ray_node.sh trainer_rollout           # one machine as both: half its GPUs each (GPU=b200)
+#   bash scripts/start_ray_node.sh colocated                 # one machine as both: every GPU (GPU=b200_colocated)
 #   bash scripts/start_ray_node.sh robodojo <head ip>:6379   # a RoboDojo simulator machine
 #   bash scripts/start_ray_node.sh robolab <head ip>:6379    # a RoboLab simulator machine
 # Start it from a clean shell: a Conda base's compiler variables and library paths would reach the simulators. On a
@@ -14,7 +16,7 @@ set -euo pipefail
 
 # resolved: the container of a RoboDojo machine mounts the repository at its resolved path
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
-ROLE=${1:?trainer | rollout | robodojo | robolab}
+ROLE=${1:?trainer | rollout | trainer_rollout | colocated | robodojo | robolab}
 HEAD_ADDRESS=${2:-} # none: this machine is the head
 cd "$ROOT"
 
@@ -57,6 +59,16 @@ configure_gpu_machine() {
   RESOURCES="{\"$ROLE\": $GPU_N}"
   if [ "$ROLE" = rollout ]; then
     RESOURCES="{\"rollout\": $GPU_N, \"libero\": $LIBERO_SERVERS_PER_NODE}"
+  fi
+  # one machine as a trainer machine and a rollout machine of half its GPUs each: the labels only steer the pools,
+  # Ray's GPU count keeps them apart
+  if [ "$ROLE" = trainer_rollout ]; then
+    RESOURCES="{\"trainer\": $((GPU_N / 2)), \"rollout\": $((GPU_N / 2)), \"libero\": $LIBERO_SERVERS_PER_NODE}"
+  fi
+  # one machine whose every GPU trains and generates (trainer_mode colocate_async): the replicas are the actor's, so
+  # the label rollout only places TransferQueue's storage units (a recipe's TQ_NODE_RESOURCE)
+  if [ "$ROLE" = colocated ]; then
+    RESOURCES="{\"trainer\": $GPU_N, \"rollout\": $GPU_N, \"libero\": $LIBERO_SERVERS_PER_NODE}"
   fi
   # Ray's workers bind ports 10002-19999 by default, which the ephemeral range can cover: a port picked with bind(0),
   # as verl's TCPStore master port, could then go to a worker that starts before the store binds it.
@@ -147,7 +159,7 @@ configure_simulator_processes() {
 }
 
 case "$ROLE" in
-  trainer | rollout)
+  trainer | rollout | trainer_rollout | colocated)
     configure_gpu_machine
     ;;
   robodojo)
@@ -159,7 +171,7 @@ case "$ROLE" in
     configure_simulator_processes
     ;;
   *)
-    echo "unknown role $ROLE (trainer | rollout | robodojo | robolab)"
+    echo "unknown role $ROLE (trainer | rollout | trainer_rollout | colocated | robodojo | robolab)"
     exit 1
     ;;
 esac

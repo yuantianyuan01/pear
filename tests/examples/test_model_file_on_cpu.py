@@ -47,4 +47,4 @@ def test_an_unknown_gpu_ends_the_recipe():
     process = sourced("a100", "echo not reached")
 
     assert process.returncode == 1
-    assert process.stdout == "unknown GPU a100 (gb300 | h100)\n"
+    assert process.stdout == "unknown GPU a100 (gb300 | h100 | b200 | b200_colocated)\n"

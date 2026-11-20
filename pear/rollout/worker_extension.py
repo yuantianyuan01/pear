@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import gc
+from typing import TYPE_CHECKING
 
 import torch
 
 from pear.models.kernels import RolloutKernels
-from pear.rollout.vllm_patches import Fp32Modules
+from pear.rollout.vllm_patches import Fp32Modules, KVCacheMemory
+from pear.utils.logging_utils import get_logger
 from verl.workers.rollout.vllm_rollout.utils import vLLMColocateWorkerExtension
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+logger = get_logger(__name__, default_level="INFO")  # what a replica beside the trainer releases, in its log
 
 
 class PearVLLMWorkerExtension(vLLMColocateWorkerExtension):
@@ -14,9 +21,10 @@ class PearVLLMWorkerExtension(vLLMColocateWorkerExtension):
     a sync."""
 
     ERROR_NAME_LIMIT = 4  # a failed check's error names at most this many of the parameters it found
+    GIB = 1 << 30
 
-    def __new__(cls, **kwargs) -> PearVLLMWorkerExtension:
-        instance = super().__new__(cls, **kwargs)
+    def __new__(cls, *, vllm_config: VllmConfig, **kwargs) -> PearVLLMWorkerExtension:
+        instance = super().__new__(cls, vllm_config=vllm_config, **kwargs)
         # weights kept in fp32 (rollout.fp32_modules, exported by PearVLLMServer), cast as the model is built
         fp32_modules = Fp32Modules.from_env()
         if fp32_modules is not None:
@@ -24,7 +32,11 @@ class PearVLLMWorkerExtension(vLLMColocateWorkerExtension):
         # the model family's vLLM classes and patches (rollout.kernels, named by PearVLLMServer)
         kernels = RolloutKernels.from_env()
         if kernels is not None:
-            kernels.install_worker(kwargs.get("vllm_config"))
+            kernels.install_worker(vllm_config)
+        # the KV cache under a CuMem tag of its own, which a replica beside the trainer releases alone (exported by
+        # PearVLLMServer)
+        if KVCacheMemory.from_env():
+            KVCacheMemory.install()
 
         return instance
 
@@ -59,6 +71,22 @@ class PearVLLMWorkerExtension(vLLMColocateWorkerExtension):
                 f"{len(unconverted_weights)} parameters of rollout.fp32_modules={list(patterns)} not in fp32: "
                 f"{unconverted_weights[: self.ERROR_NAME_LIMIT]}"
             )
+
+    def discard_kv_cache(self) -> None:
+        """Release the KV cache's memory and the allocator's unused blocks to the trainer beside this replica; the
+        weights, the rollout kernels' state and the CUDA graphs stay."""
+        discarded_bytes = KVCacheMemory.discard()
+        self.release_cached_memory()
+        free_bytes, _ = torch.cuda.mem_get_info()
+        logger.info(
+            "discarded the KV cache's %.2f GiB; %.2f GiB of the GPU free",
+            discarded_bytes / self.GIB,
+            free_bytes / self.GIB,
+        )
+
+    def restore_kv_cache(self) -> None:
+        """Map the KV cache's memory back, empty, at the addresses the CUDA graphs captured."""
+        KVCacheMemory.restore(self.model_runner)
 
     def release_cached_memory(self) -> None:
         """Return the caching allocator's unused blocks before a weight sync."""

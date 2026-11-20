@@ -37,6 +37,11 @@ trainer:
   v1:
     separate_async:
       num_warmup_batches: 0
+    # trainer_mode colocate_async (pear.trainer.trainer.PearColocateTrainer): every GPU generates until a batch is
+    # ready, then trains; the replicas are hybrid (hybrid_engine=true) and release only their KV cache for the update
+    # (rollout.enable_sleep_mode=true). The session cap refills the rollout in its place too
+    colocate_async:
+      num_warmup_batches: 0
 
 actor_rollout_ref:
   hybrid_engine: false  # standalone vLLM replicas on the rollout machines, none on the trainer's GPUs

@@ -6,7 +6,7 @@ import ray
 from pear.models.kernels import RolloutKernels
 from pear.rollout.config import PearRolloutConfig
 from pear.rollout.lmcache import LMCacheVLLMServer
-from pear.rollout.vllm_patches import Fp32Modules
+from pear.rollout.vllm_patches import Fp32Modules, KVCacheMemory
 from verl.workers.rollout.replica import RolloutMode, RolloutReplicaRegistry
 from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMReplica
 
@@ -26,6 +26,10 @@ class PearVLLMServer(LMCacheVLLMServer):
         super()._preprocess_engine_kwargs(engine_kwargs)
         # the worker processes started below inherit this environment: the weights they keep in fp32
         Fp32Modules.export(self.config.fp32_modules)
+        # and, beside the trainer (trainer_mode colocate_async), their KV cache under a tag of its own, which
+        # release_kv_cache releases alone
+        if self.rollout_mode == RolloutMode.HYBRID:
+            KVCacheMemory.export(self.config.enable_sleep_mode, self.config.free_cache_engine)
 
     def _postprocess_compilation_config(self, compilation_config: dict) -> None:
         if self.config.kernels:
@@ -43,6 +47,12 @@ class PearVLLMServer(LMCacheVLLMServer):
             await self.engine.collective_rpc(method="check_kernels")
 
     async def release_kv_cache(self) -> None:
+        # beside the trainer (trainer_mode colocate_async): the KV cache's memory alone, for the actor's update
+        if self.rollout_mode == RolloutMode.HYBRID:
+            if self.node_rank == 0:
+                await self.engine.collective_rpc("discard_kv_cache")
+            return
+
         if self.node_rank == 0 and self.rollout_mode != RolloutMode.COLOCATED:
             # the sender casts every weight to the replicas' dtype except the fp32 modules, which the workers verify
             await self.engine.collective_rpc("check_fp32_modules", args=(self.config.fp32_modules,))
@@ -50,6 +60,15 @@ class PearVLLMServer(LMCacheVLLMServer):
             await self.engine.collective_rpc("release_cached_memory")
 
         await super().release_kv_cache()
+
+    async def resume_kv_cache(self) -> None:
+        # beside the trainer, after the weight sync, whose cache reset left no prefix of the old weights
+        if self.rollout_mode == RolloutMode.HYBRID:
+            if self.node_rank == 0:
+                await self.engine.collective_rpc("restore_kv_cache")
+            return
+
+        await super().resume_kv_cache()
 
 
 class PearVLLMReplica(vLLMReplica):

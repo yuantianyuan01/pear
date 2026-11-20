@@ -61,3 +61,79 @@ class Fp32Modules:
     def matches(self, name: str) -> bool:
         """Whether a weight's or a module's name contains one of the names."""
         return any(pattern in name for pattern in self.names)
+
+
+class KVCacheMemory:
+    """A replica's KV cache tensors under an allocation tag of vLLM's CuMem allocator (rollout.enable_sleep_mode) of
+    their own: everything else vLLM allocates with them under its tag kv_cache (its attention backends' and input
+    batch's buffers) stays out, so a replica beside the trainer can unmap the KV cache alone while the trainer holds
+    the GPUs and map it back at the same addresses, which its CUDA graphs captured."""
+
+    TAG = "pear_kv_cache"
+    VLLM_TAG = "kv_cache"  # the tag under which vLLM's worker allocates the engine's KV cache
+    # set by the server of a replica beside the trainer for its worker processes, which inherit its environment
+    ENV = "PEAR_KV_CACHE_TAG"
+
+    @classmethod
+    def export(cls, enable_sleep_mode: bool, free_cache_engine: bool) -> None:
+        """Have the worker processes this process starts afterwards allocate their KV cache under TAG, as the replica of
+        a trainer beside it does (it releases its KV cache alone): the tag lives in vLLM's CuMem allocator
+        (rollout.enable_sleep_mode), and verl's sleep (rollout.free_cache_engine) would unmap it for good, its wake-up
+        mapping back vLLM's own tags only."""
+        if not enable_sleep_mode or free_cache_engine:
+            raise ValueError(
+                "a replica beside the trainer releases its KV cache alone: it requires rollout.enable_sleep_mode=true "
+                f"and rollout.free_cache_engine=false, not {enable_sleep_mode} and {free_cache_engine}"
+            )
+        os.environ[cls.ENV] = "1"
+
+    @classmethod
+    def from_env(cls) -> bool:
+        """Whether the server exported it: the worker processes of other replicas leave the KV cache to vLLM."""
+        return os.environ.get(cls.ENV) == "1"
+
+    @classmethod
+    def install(cls) -> None:
+        """Allocate the KV cache tensors of the engine this process builds under TAG."""
+        from vllm.device_allocator.cumem import CuMemAllocator
+        from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+        vllm_allocate_kv_cache_tensors = GPUModelRunner._allocate_kv_cache_tensors
+
+        def _allocate_kv_cache_tensors(runner, kv_cache_config):
+            allocator = CuMemAllocator.get_instance()
+            # the minimal KV cache of the memory profiling is allocated outside the tagged pools and freed after it
+            if allocator.current_tag != cls.VLLM_TAG:
+                return vllm_allocate_kv_cache_tensors(runner, kv_cache_config)
+
+            with allocator.use_memory_pool(tag=cls.TAG):
+                kv_cache_raw_tensors = vllm_allocate_kv_cache_tensors(runner, kv_cache_config)
+            # the distinct buffers (layers may share one), which a restore zeroes as vLLM allocated them
+            runner.pear_kv_cache_tensors = list({id(t): t for t in kv_cache_raw_tensors.values()}.values())
+
+            return kv_cache_raw_tensors
+
+        GPUModelRunner._allocate_kv_cache_tensors = _allocate_kv_cache_tensors
+
+    @classmethod
+    def discard(cls) -> int:
+        """Unmap the KV cache's memory, its contents discarded; returns its bytes."""
+        from vllm.device_allocator.cumem import CuMemAllocator
+
+        allocator = CuMemAllocator.get_instance()
+        allocations = [data for data in allocator.pointer_to_data.values() if data.tag == cls.TAG]
+        if not allocations or any(data.is_asleep for data in allocations):
+            raise RuntimeError(f"no mapped KV cache under the allocation tag {cls.TAG} to discard")
+
+        allocator.discard(cls.TAG)
+
+        return sum(data.handle[1] for data in allocations)
+
+    @classmethod
+    def restore(cls, runner) -> None:
+        """Map the KV cache's memory back, zeroed."""
+        from vllm.device_allocator.cumem import CuMemAllocator
+
+        CuMemAllocator.get_instance().wake_up(tags=[cls.TAG])
+        for tensor in runner.pear_kv_cache_tensors:
+            tensor.zero_()

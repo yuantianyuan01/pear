@@ -16,6 +16,7 @@ from pear.rollout.lmcache import LMCacheSidecar
 from pear.rollout.server import PearVLLMServer
 from pear.utils.net_utils import free_port
 from verl.utils.device import get_visible_devices_keyword
+from verl.workers.rollout.replica import RolloutMode
 
 # `lmcache server` as the tests run it: it records how it was started, reports its tier as pinned (or exits, or stops
 # half way, by SIDECAR_MODE) and answers the clear of its HTTP API with SIDECAR_CLEAR_STATUS
@@ -145,6 +146,7 @@ class Replica:
             custom={"lmcache": lmcache_config}, enable_sleep_mode=enable_sleep_mode, fp32_modules=[]
         )
         server.replica_rank, server.node_rank = cls.RANK, 0
+        server.rollout_mode = RolloutMode.STANDALONE  # a replica of the rollout machines
 
         return server
 

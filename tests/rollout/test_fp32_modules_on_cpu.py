@@ -87,7 +87,7 @@ def test_the_weights_load_their_fp32_values(construction):
 
 def test_the_receiver_requires_every_fp32_weight_listed(construction):
     Fp32Modules(FP32_MODULES).install()
-    extension = PearVLLMWorkerExtension.__new__(PearVLLMWorkerExtension)
+    extension = object.__new__(PearVLLMWorkerExtension)  # its checks alone: no worker built
     extension.model_runner = SimpleNamespace(
         vllm_config=SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16)),
         model=base_loader.initialize_model(vllm_config=None, model_config=None, prefix=""),
@@ -101,7 +101,7 @@ def test_the_receiver_requires_every_fp32_weight_listed(construction):
 
 def test_the_receiver_requires_every_listed_weight_in_fp32(construction):
     # the cast at the model's construction did not run: the vision tower is in bf16, as vLLM built it
-    extension = PearVLLMWorkerExtension.__new__(PearVLLMWorkerExtension)
+    extension = object.__new__(PearVLLMWorkerExtension)  # its checks alone: no worker built
     extension.model_runner = SimpleNamespace(
         vllm_config=SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16)),
         model=base_loader.initialize_model(vllm_config=None, model_config=None, prefix=""),
