@@ -19,7 +19,7 @@ import torch
 from PIL import Image
 
 from pear.envs.libero.controller import MotionController
-from pear.sim.env import StatelessEnv
+from pear.sim.env import StatefulEnv, StatelessEnv
 from pear.sim.process import SimulatorProcess
 from pear.sim.schemas import EnvResult, ServerContext
 
@@ -152,37 +152,51 @@ class LiberoEnv(StatelessEnv):
                         self.scene, observation, action
                     ).move(max_step_n - len(history))
 
-            result: EnvResult = {
-                "images": None,  # the frames come below, while the episode goes on
-                "state": MotionController.state(self.scene, observation),
-                "actions": actions,
-                "rewards": rewards,
-                "done": done,
-                "executed": len(actions),
-                "outcome": outcome,  # reached | stopped | done | budget | timeout
-                "instruction": re.sub(
-                    r"\b(left|right)\b",
-                    lambda match: self.MIRRORED_SIDE_BY_SIDE[match.group(1)],
-                    str(self._benchmark().get_task(self.task_id).language),
-                ),
-            }
-            if not done:
-                if len(history) or actions:  # the reset rendered its last step, the replay and the action nothing
-                    observation = self.scene.env._get_observations(force_update=True)
-
-                # each camera's RGB frame, rotated 180 degrees
-                result["images"] = [
-                    Image.fromarray(
-                        np.ascontiguousarray(
-                            observation[self.OBSERVATION_KEY_BY_CAMERA[camera]][::-1, ::-1], dtype=np.uint8
-                        )
-                    )
-                    for camera in self.CAMERAS
-                ]
+            result = self._result(observation, actions, rewards, done, outcome)
+            # the reset rendered its last step, the replay and the action nothing
+            if not done and (len(history) or actions):
+                observation = self.scene.env._get_observations(force_update=True)
+            self._add_frames(result, observation)
         finally:
             self._close_scene()  # drop the EGL renderer and the MuJoCo scene: idle episodes hold no memory
 
         return result
+
+    def _result(
+        self,
+        observation: dict[str, np.ndarray],
+        actions: list[list[float]],
+        rewards: list[float],
+        done: bool,
+        outcome: str | None,
+    ) -> EnvResult:
+        """A call's result before its frames: the state from the controller's last observation."""
+        return {
+            "images": None,  # the frames come with _add_frames, while the episode goes on
+            "state": MotionController.state(self.scene, observation),
+            "actions": actions,
+            "rewards": rewards,
+            "done": done,
+            "executed": len(actions),
+            "outcome": outcome,  # reached | stopped | done | budget | timeout
+            "instruction": re.sub(
+                r"\b(left|right)\b",
+                lambda match: self.MIRRORED_SIDE_BY_SIDE[match.group(1)],
+                str(self._benchmark().get_task(self.task_id).language),
+            ),
+        }
+
+    def _add_frames(self, result: EnvResult, observation: dict[str, np.ndarray]) -> None:
+        """Each camera's RGB frame of a rendered ``observation``, rotated 180 degrees, while the episode goes on."""
+        if not result["done"]:
+            result["images"] = [
+                Image.fromarray(
+                    np.ascontiguousarray(
+                        observation[self.OBSERVATION_KEY_BY_CAMERA[camera]][::-1, ::-1], dtype=np.uint8
+                    )
+                )
+                for camera in self.CAMERAS
+            ]
 
     def _bind_rendering(self):
         """Binds this process's GL backend (Mesa's EGL software device), then imports the simulator packages."""
@@ -303,3 +317,101 @@ class LiberoEnv(StatelessEnv):
             self._render_cache[key] = result
 
         return result
+
+
+class StatefulLiberoEnv(StatefulEnv, LiberoEnv):
+    """LiberoEnv with each episode kept live in one simulator process from its open to its close: an action continues
+    the episode's scene where the last one left it, instead of rebuilding the scene and replaying the episode's native
+    actions (LiberoEnv.rollout), with the same results. Its tool config gives processes_per_server; a server's processes
+    hold an episode each."""
+
+    START_PROCESS_N = 4  # of a server's processes starting at once
+    OPEN_TIMEOUT_S = LiberoEnv.ROLLOUT_TIMEOUT_S
+    STEP_TIMEOUT_S = LiberoEnv.ROLLOUT_TIMEOUT_S
+
+    @classmethod
+    def session_cap(cls, config: dict[str, Any]) -> int:
+        """An episode holds a process from its open to its close: the processes of every server."""
+        import ray
+
+        return cls.server_n(config, ray.cluster_resources()) * int(config["processes_per_server"])
+
+    @classmethod
+    def setup_env(cls, context: ServerContext) -> tuple[list[SimulatorProcess], int]:
+        """LiberoEnv's simulator process, processes_per_server times."""
+        [process], _ = super().setup_env(context)
+        processes = [
+            SimulatorProcess(
+                f"sim{index}",
+                cls,
+                process.command[0],
+                process.context_args,
+                process.variables,
+                process.cwd,
+                process.log_dir,
+            )
+            for index in range(int(context.config["processes_per_server"]))
+        ]
+
+        return processes, cls.START_PROCESS_N
+
+    def open(self) -> EnvResult:
+        """The episode's scene, as LiberoEnv.rollout builds it, and the result of its initial observation."""
+        self.observation = self._open_scene()  # rendered: the last stabilization step's frames
+        self.step_n = 0  # the native actions executed so far
+        result = self._result(self.observation, [], [], False, None)
+        self._add_frames(result, self.observation)
+
+        return result
+
+    def step(self, action: dict[str, Any]) -> EnvResult:
+        """Carries out ``action`` in the live scene within the suite's step budget, as LiberoEnv.rollout does after its
+        replay."""
+        max_step_n = self.MAX_STEP_N_BY_SUITE[self.suite]
+        actions: list[list[float]] = []
+        rewards: list[float] = []
+        outcome = None
+        done = self.step_n >= max_step_n  # nothing left to execute: the budget is already spent
+        if not done:
+            with self._no_render():  # the controller steps the scene and reads only proprioception
+                self.observation, actions, rewards, done, outcome = MotionController(
+                    self.scene, self.observation, action
+                ).move(max_step_n - self.step_n)
+        result = self._result(self.observation, actions, rewards, done, outcome)
+
+        # the frames: rendered as LiberoEnv.rollout renders them, unless nothing has moved since the open's
+        frames = self._render() if not done and (self.step_n or actions) else self.observation
+        self.step_n += len(actions)
+        self._add_frames(result, frames)
+
+        return result
+
+    def close(self) -> None:
+        self._close_scene()
+
+    def _render(self) -> dict[str, np.ndarray]:
+        """The observation of the current state with its frames rendered, as LiberoEnv.rollout renders it at the end of
+        a call. robosuite's forced update advances each observable's sampling clock and marks it sampled, which shifts
+        when the next steps sample their observations; LiberoEnv.rollout drops the scene after it, so the observables'
+        sampling state and cache are put back as they were."""
+        env = self.scene.env
+        kept = [
+            (
+                observable,
+                observable._time_since_last_sample,
+                observable._sampled,
+                observable._current_delay,
+                observable._current_observed_value,
+            )
+            for observable in env._observables.values()
+        ]
+        cache = dict(env._obs_cache)
+        frames = env._get_observations(force_update=True)
+        for observable, since_sample, sampled, delay, value in kept:
+            observable._time_since_last_sample = since_sample
+            observable._sampled = sampled
+            observable._current_delay = delay
+            observable._current_observed_value = value
+        env._obs_cache = cache
+
+        return frames

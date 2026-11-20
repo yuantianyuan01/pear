@@ -2,10 +2,18 @@ import pytest
 from omegaconf import DictConfig, OmegaConf
 
 from pear.trainer.config import RunConfig
+from repository import REPO
 
 SEQS_PER_SESSION = 2  # base.yaml's run_sizes
 SEQS_PER_AGENT_WORKER = 8
 VERL_SIZES = (1024, 8, None)  # verl's keys before a run's sizes are set
+LIBERO_CONFIGS = REPO / "pear" / "envs" / "libero" / "configs"
+# a stage-1 run's tool config, training episodes and validation episodes: LiberoEnv's
+TOOL_CONFIG = str(LIBERO_CONFIGS / "tool_config.yaml")
+EPISODES = {
+    "train_files": [str(LIBERO_CONFIGS / "libero_gso_all.json")],
+    "val_files": [str(LIBERO_CONFIGS / "libero_goal_val.json")],
+}
 
 
 class Run:
@@ -22,8 +30,10 @@ class Run:
                     "seqs_per_session": SEQS_PER_SESSION,
                     "seqs_per_agent_worker": SEQS_PER_AGENT_WORKER,
                 },
+                "data": EPISODES,
                 "actor_rollout_ref": {
                     "rollout": {
+                        "multi_turn": {"tool_config_path": TOOL_CONFIG},
                         "nnodes": machine_n,
                         "n_gpus_per_node": gpus_per_machine,
                         "tensor_model_parallel_size": tensor_parallel_size,
@@ -87,3 +97,25 @@ def test_a_prepared_run_s_workers_environment_is_plain_values():
     # as verl takes it, outside the run's config: no interpolation left to resolve there
     runtime_env = OmegaConf.to_container(config.ray_kwargs.ray_init.runtime_env, resolve=False)
     assert runtime_env == {"env_vars": {"PEAR_LOG_DIR": "/runs/a_run/sim"}}
+
+
+@pytest.mark.parametrize("key", ["train_files", "val_files"])
+def test_a_run_refuses_episode_files_no_tool_of_its_tool_config_plays(key):
+    # the stateful env's tool, with LiberoEnv's episodes of the recipe's defaults beside the stateful ones
+    config = Run.config(2, 4, 2, sessions_per_replica=32)
+    config.actor_rollout_ref.rollout.multi_turn.tool_config_path = str(LIBERO_CONFIGS / "tool_config_stateful.yaml")
+    config.data = {
+        "train_files": [str(LIBERO_CONFIGS / "libero_gso_train_stateful.json")],
+        "val_files": [str(LIBERO_CONFIGS / "libero_gso_heldout_stateful.json")],
+    }
+    config.data[key] = [*config.data[key], EPISODES[key][0]]
+
+    variable = RunConfig.EPISODE_FILE_VARIABLES[key]
+    with pytest.raises(ValueError) as refusal:
+        RunConfig(config).prepare()
+
+    assert str(refusal.value).startswith(
+        f"data.{key} (a recipe's {variable}) has {EPISODES[key][0]}, whose episodes are of "
+        "pear.envs.libero.env.LiberoEnv, which no tool of the tool config"
+    )
+    assert f": set {variable} to episode files of pear.envs.libero.env.StatefulLiberoEnv" in str(refusal.value)

@@ -19,7 +19,7 @@ from verl.tools.base_tool import BaseTool
 ENVS = REPO / "pear" / "envs"
 FAMILIES = sorted(path.parent for path in ENVS.glob("*/env.py"))  # a family: a directory with its env class
 # the tool config of each family, and the recipes' own, which combine families
-TOOL_CONFIGS = sorted([*ENVS.glob("*/configs/tool_config.yaml"), *REPO.glob("examples/**/*_tool_config.yaml")])
+TOOL_CONFIGS = sorted([*ENVS.glob("*/configs/tool_config*.yaml"), *REPO.glob("examples/**/*_tool_config.yaml")])
 # the families' episode files: the JSON files of their configs that name an env class
 EPISODE_FILES = sorted(path for path in ENVS.glob("*/configs/*.json") if '"env_class"' in path.read_text())
 AGENT_LOOP_CONFIG = REPO / "pear" / "agent_loop" / "config.yaml"
@@ -29,6 +29,10 @@ ROBOTS = REPO / "pear" / "deploy" / "station" / "control" / "robots"
 ROBOT_CONFIGS = sorted(ROBOTS.glob("*/config.yaml"))  # each robot's defaults, read over the station's
 # what only a station knows of the keys every station has: its models and its run directory
 STATION_OWN_KEYS = {"default_model", "models", "run_dir"}
+LIBERO_CONFIGS = ENVS / "libero" / "configs"
+# LIBERO's stage-1 episodes (libero_gso_all_stateful.json) split into the training's and the held-out validation's, with
+# the number of each: trials 0-44 and 45-49 of every suite and task
+EPISODE_SPLITS = {"libero_gso_train_stateful.json": 1350, "libero_gso_heldout_stateful.json": 150}
 
 
 class ShippedConfigs:
@@ -103,6 +107,23 @@ def test_every_episode_of_a_file_is_arguments_of_its_env_class_which_a_tool_conf
         # as the simulator process calls it, without the simulator: the arguments are the constructor's own
         constructor.bind(None, **env_args)
         assert isinstance(env_class.task_name(env_args), str)
+
+
+def test_the_held_out_episodes_are_none_of_the_training_s_and_both_together_are_all_of_stage_1_s():
+    all_episodes = ShippedConfigs.episodes(LIBERO_CONFIGS / "libero_gso_all_stateful.json")
+    splits = {name: ShippedConfigs.episodes(LIBERO_CONFIGS / name) for name in EPISODE_SPLITS}
+    [train, held_out] = [{json.dumps(env_args, sort_keys=True) for env_args in splits[name]} for name in EPISODE_SPLITS]
+
+    assert {name: len(episodes) for name, episodes in splits.items()} == EPISODE_SPLITS
+    assert len(train) + len(held_out) == len(all_episodes) == 1500  # no episode twice in a file
+    assert not train & held_out
+    assert train | held_out == {json.dumps(env_args, sort_keys=True) for env_args in all_episodes}
+    assert {env_args["trial_id"] for env_args in splits["libero_gso_heldout_stateful.json"]} == set(range(45, 50))
+    # the same family's episodes: played by the same tool (tool_config_stateful.yaml), counted under the same suites
+    assert {
+        json.loads((LIBERO_CONFIGS / name).read_text())["env_class"]
+        for name in [*EPISODE_SPLITS, "libero_gso_all_stateful.json"]
+    } == {"pear.envs.libero.env.StatefulLiberoEnv"}
 
 
 def test_the_agent_loop_config_holds_the_loop_the_trainer_config_names():

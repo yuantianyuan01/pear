@@ -1,8 +1,11 @@
+import json
 from dataclasses import dataclass
+from pathlib import Path
 
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from pear.trainer.engine import PearFSDPEngine
+from verl.utils.import_utils import resolve_config_path
 from verl.workers.config import FSDPEngineConfig
 
 
@@ -40,13 +43,44 @@ class RunConfig:
     def __init__(self, config: DictConfig) -> None:
         self.config = config
 
+    # data's keys of the run's episode files, each with the recipe variable that gives it (examples/: the training's
+    # recipes give VAL_EPISODES apart, an evaluation's recipe both as EPISODES) and the one of the tool config
+    EPISODE_FILE_VARIABLES = {"train_files": "EPISODES", "val_files": "VAL_EPISODES"}
+    TOOL_CONFIG_VARIABLE = "TOOL_CONFIG"
+
     def prepare(self) -> None:
-        """Sets what follows from the run's sizes and resolves the workers' environment."""
+        """Checks that a tool plays the episodes of every episode file, sets what follows from the run's sizes and
+        resolves the workers' environment."""
+        self._check_tools()
         self._set_sizes()
 
         # verl merges the workers' environment into its own outside this config, where a value that interpolates one of
         # the run's keys would stay its text
         OmegaConf.resolve(self.config.ray_kwargs)
+
+    def _check_tools(self) -> None:
+        """Raises unless the run's tool config has a tool of the env class of every episode file (data.train_files,
+        data.val_files): an episode of another env class would fail its trajectory at its first turn."""
+        tool_config_path = self.config.actor_rollout_ref.rollout.multi_turn.tool_config_path
+        if tool_config_path is None:
+            raise ValueError(
+                "a run plays its episodes with the tools of actor_rollout_ref.rollout.multi_turn.tool_config_path"
+            )
+        tools = OmegaConf.load(resolve_config_path(tool_config_path)).tools
+        env_classes = {tool.config.env_class for tool in tools}
+
+        for key, variable in self.EPISODE_FILE_VARIABLES.items():
+            # one path or several, as verl's dataset takes them
+            files = self.config.data[key]
+            for path in files if isinstance(files, ListConfig | list) else [files]:
+                env_class = json.loads(Path(path).read_text())["env_class"]
+                if env_class not in env_classes:
+                    raise ValueError(
+                        f"data.{key} (a recipe's {variable}) has {path}, whose episodes are of {env_class}, which no "
+                        f"tool of the tool config {tool_config_path} ({self.TOOL_CONFIG_VARIABLE}) plays: set "
+                        f"{variable} to episode files of {' or '.join(sorted(env_classes))}, or "
+                        f"{self.TOOL_CONFIG_VARIABLE} to a tool config of {env_class}"
+                    )
 
     def _set_sizes(self) -> None:
         """Sets verl's keys that follow from run_sizes: a replica's decoding slots, the agent loop's processes and the

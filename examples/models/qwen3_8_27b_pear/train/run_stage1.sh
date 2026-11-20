@@ -22,8 +22,15 @@ MODEL=${MODEL:-$WORK_DIR/models/Qwen3.8-27B}
 VERL_ENV=${VERL_ENV:-$WORK_DIR/envs/verl}
 # the head's own disk: the LOCAL_DIR scripts/start_ray_node.sh got there, with the caches of what is compiled
 LOCAL_DIR=${LOCAL_DIR:-/var/tmp/${USER:-$(id -un)}/pear}
+# TOOL_CONFIG, EPISODES and VAL_EPISODES name one env class: set the three together, or the launch refuses the mix
+# (even without a validation). By default LiberoEnv's; StatefulLiberoEnv's, of pear/envs/libero/configs:
+# TOOL_CONFIG=tool_config_stateful.yaml, EPISODES=libero_gso_train_stateful.json (trials 0-44) or
+# libero_gso_all_stateful.json, VAL_EPISODES=libero_gso_heldout_stateful.json (trials 45-49)
+TOOL_CONFIG=${TOOL_CONFIG:-$ROOT/pear/envs/libero/configs/tool_config.yaml}
 # the episodes: files of pear/envs/libero/configs or your own, comma-separated
 EPISODES=${EPISODES:-$ROOT/pear/envs/libero/configs/libero_gso_all.json}
+# the validation's episodes, comma-separated too: by default libero_goal's trials 40-49
+VAL_EPISODES=${VAL_EPISODES:-$ROOT/pear/envs/libero/configs/libero_goal_val.json}
 # upper bounds: a run ends when you stop it
 STEPS=${STEPS:-1000}
 EPOCHS=${EPOCHS:-100}
@@ -47,7 +54,6 @@ MAX_MODEL_LEN=$((MAX_PROMPT + MAX_RESPONSE))
 source "$ROOT/examples/models/qwen3_8_27b_pear/qwen3_8_27b.sh"
 
 # ---- derived ----
-TOOL_CONFIG=$ROOT/pear/envs/libero/configs/tool_config.yaml
 # one 512 x 512 LIBERO frame in the model's tokens
 IMAGE_TOKENS=$(model_image_tokens 512 512)
 # images in one prompt: only the token budget bounds the observations
@@ -60,9 +66,9 @@ START_TIME=$(date -u +%Y%m%dT%H%M%SZ)
 
 # ---- parameter arrays ----
 DATA_ARGS=(
-  # the episode files, turned into rows by pear/agent_loop/dataset.py; validation on libero_goal's trials 40-49
+  # the episode files, turned into rows by pear/agent_loop/dataset.py
   "data.train_files=[$EPISODES]"
-  "data.val_files=[$ROOT/pear/envs/libero/configs/libero_goal_val.json]"
+  "data.val_files=[$VAL_EPISODES]"
   data.max_prompt_length="$MAX_PROMPT"
   data.max_response_length="$MAX_RESPONSE"
   data.train_batch_size="$BATCH"

@@ -1,0 +1,12 @@
+# The LIBERO family with its episodes kept live in the simulator processes (StatefulLiberoEnv) instead of a rebuild and
+# a replay per call (tool_config.yaml): each server runs processes_per_server processes, one episode each, so a run's
+# sessions are at most (rollout machines x LIBERO_SERVERS_PER_NODE) x processes_per_server (a few more processes than
+# sessions: a process starts again after its episode, while the next session waits for one). Its episode files name
+# pear.envs.libero.env.StatefulLiberoEnv (libero_gso_all_stateful.json).
+tools:
+  - class_name: pear.envs.tool.EnvironmentTool
+    config:
+      type: native
+      env_class: pear.envs.libero.env.StatefulLiberoEnv
+      log_dir: ${oc.env:PEAR_LOG_DIR}
+      processes_per_server: 10
