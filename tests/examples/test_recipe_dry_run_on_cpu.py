@@ -339,3 +339,16 @@ def test_stage_1_freezes_the_vision_tower_when_asked_and_trains_it_by_default(tm
 def test_stage_1_refuses_a_freeze_of_the_vision_tower_other_than_true_or_false(tmp_path):
     with pytest.raises(RuntimeError, match="FREEZE_VISION=yes: true or false"):
         RecipeDryRun(REPO, tmp_path).run(STAGE_1, "b200_colocated", {"FREEZE_VISION": "yes"})
+
+
+@pytest.mark.parametrize("variables, length_bonus", [({}, 0), ({"LENGTH_BONUS": "0.2"}, 0.2)])
+def test_stage_1_gives_the_length_bonus_when_asked_and_none_by_default(tmp_path, variables, length_bonus):
+    launch = RecipeDryRun(REPO, tmp_path).run(STAGE_1, "b200_colocated", variables)
+
+    assert ComposedConfig(launch.composed_config).value("length_bonus") == length_bonus
+
+
+@pytest.mark.parametrize("length_bonus", ["0.6", "-0.1", "1e-1", "a"])
+def test_stage_1_refuses_a_length_bonus_other_than_a_number_from_0_to_half(tmp_path, length_bonus):
+    with pytest.raises(RuntimeError, match=f"LENGTH_BONUS={length_bonus}: a number from 0 to 0.5"):
+        RecipeDryRun(REPO, tmp_path).run(STAGE_1, "b200_colocated", {"LENGTH_BONUS": length_bonus})

@@ -7,6 +7,7 @@ from typing import Any
 
 import numpy as np
 import ray
+import torch
 import transfer_queue as tq
 from omegaconf import DictConfig
 from tensordict import TensorDict
@@ -17,6 +18,7 @@ from pear.envs.tool import EnvironmentTool
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.trainer.replay_buffer import PearReplayBuffer
 from pear.utils.logging_utils import get_logger
+from verl.protocol import DataProto
 from verl.trainer.ppo.v1 import AgentLoopManagerTQ, PPOTrainer, get_trainer_cls
 from verl.trainer.ppo.v1.trainer_base import marked_timer
 from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
@@ -129,11 +131,13 @@ class SessionCapMixin:
 
 class PearTrainerMixin(SessionCapMixin):
     """What PEAR's trainers do on top of a verl trainer of a mode: the replay buffer refills the rollout by the room the
-    session caps leave, and a resumed run finishes the prompt groups that were in flight at its checkpoint."""
+    session caps leave, a resumed run finishes the prompt groups that were in flight at its checkpoint, and the rewards
+    of a group's successes get its length bonus (length_bonus)."""
 
     # verl's in-flight statuses and the one of a restored group still waiting for room under the session cap
     INFLIGHT_PROMPT_STATUSES = (*PPOTrainer.INFLIGHT_PROMPT_STATUSES, PearReplayBuffer.QUEUED_STATUS)
     ERROR_KEY_LIMIT = 5  # trajectories an error names at most
+    MAX_LENGTH_BONUS = 0.5  # λ: a success's reward stays at 1 - λ/2 or more, above a failure's 0
 
     def __init__(self, config: DictConfig) -> None:
         # trainer.v1.trainer_mode names the verl trainer whose config a run reads: the one this trainer extends
@@ -143,6 +147,13 @@ class PearTrainerMixin(SessionCapMixin):
                 f"trainer.v1.trainer_mode={config.trainer.v1.trainer_mode} selects {mode_trainer.__name__}, "
                 f"which {type(self).__name__} does not extend"
             )
+        length_bonus = float(config.length_bonus)
+        if not 0.0 <= length_bonus <= self.MAX_LENGTH_BONUS:
+            raise ValueError(f"length_bonus={length_bonus}: from 0 (off) to {self.MAX_LENGTH_BONUS}")
+        # without the DAPO filter an all-success group would train on its length bonus alone, which the GRPO std
+        # normalization turns into full-size advantages
+        if length_bonus > 0.0 and not config.algorithm.filter_groups.enable:
+            raise ValueError(f"length_bonus={length_bonus} requires algorithm.filter_groups.enable=true")
 
         super().__init__(config)
         # restored in-flight prompt groups the refill sends first, under the session cap
@@ -435,6 +446,57 @@ class PearTrainerMixin(SessionCapMixin):
             metrics["training/turn_tokens/thinking/later_turns/mean"] = float(np.mean(later_thinking))
 
         return metrics
+
+    def _shape_scores(self, data: DataProto, batch_keys: list[str], metrics: dict) -> None:
+        """The length bonus of each group's successes (length_bonus: λ), in the rewards GRPO's advantages take: a success
+        of L generated tokens (its response_mask: thinking and answers, no observation) gets 1 + λ (0.5 - (L - Lmin) /
+        (Lmax - Lmin)), Lmin and Lmax its group's successes' fewest and most, when the group has two successes or more
+        of different lengths. The batch holds every trajectory of its groups (verl's sample takes a group whole, its
+        restored and resumed sessions included) and each group once; the replay buffer judged them by their rm_scores,
+        the successes, which stay as they are, and so does every success metric. The bonuses applied, over the
+        successes they apply to, and their groups go to rollout/length_bonus/* (0 when none applies). Off (λ = 0): no
+        change, no metric."""
+        length_bonus = float(self.config.length_bonus)
+        if length_bonus == 0.0:
+            return
+
+        # one trajectory per session: the agent loop's single output
+        sessions = [key.rsplit("_", 1)[0] for key in batch_keys]
+        if len(set(sessions)) != len(sessions):
+            raise ValueError("the length bonus takes one trajectory per session; a session of the batch has several")
+        # a reward is the episode's success (PearAgentLoop.run), on its last response token
+        rm_scores = data.batch["rm_scores"]
+        successes = rm_scores.sum(dim=-1)
+        if not torch.all((successes == 0.0) | (successes == 1.0)):
+            raise ValueError("the length bonus shapes rewards of 0 or 1: a reward of the batch is neither")
+        lengths = data.batch["response_mask"].sum(dim=-1).double()
+        uids = data.non_tensor_batch["uid"]
+
+        rewards = successes.clone()
+        bonuses = []
+        for uid in sorted(set(uids)):
+            rows = torch.from_numpy(np.flatnonzero(uids == uid))
+            rows = rows[successes[rows] == 1.0]
+            if len(rows) < 2:
+                continue
+            shortest, longest = lengths[rows].min(), lengths[rows].max()
+            if shortest == longest:
+                continue
+            bonus = length_bonus * (0.5 - (lengths[rows] - shortest) / (longest - shortest))
+            rewards[rows] = (1.0 + bonus).to(rewards.dtype)
+            bonuses.append(bonus)
+
+        # a success's rm_scores row is 1 on one token: the row times its reward; a failure's stays 0
+        data.batch["token_level_scores"] = rm_scores * rewards.unsqueeze(-1)
+        applied = torch.cat(bonuses) if bonuses else torch.zeros(1, dtype=torch.float64)
+        metrics.update(
+            {
+                "rollout/length_bonus/mean": float(applied.mean()),
+                "rollout/length_bonus/min": float(applied.min()),
+                "rollout/length_bonus/max": float(applied.max()),
+                "rollout/length_bonus/groups": len(bonuses),
+            }
+        )
 
     def _reissue_groups(self, restored_groups: list[RestoredGroup], partition_id: str = "train") -> None:
         """Dispatch the sessions restored prompt groups have yet to run, one batch per dispatch step."""

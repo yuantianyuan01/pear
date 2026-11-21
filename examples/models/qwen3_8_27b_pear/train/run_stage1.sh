@@ -38,6 +38,11 @@ VAL_BEFORE_TRAIN=${VAL_BEFORE_TRAIN:-false}
 # the share of the prompt groups whose episodes are written whole, a JSON line each, to RUN/trajectories; above 0 every
 # validation episode is written too (0: none)
 DUMP_FRACTION=${DUMP_FRACTION:-0}
+# λ of the length bonus of a group's successful episodes: their rewards spread over [1 - λ/2, 1 + λ/2], the shortest
+# (generated tokens: thinking and answers) highest, in a group of two successes or more of different lengths; failures
+# stay 0, and the DAPO filter and every success metric still go by success (pear/configs/training.yaml, length_bonus).
+# Applied per step: rollout/length_bonus/{mean,min,max,groups}. A number from 0 (off) to 0.5
+LENGTH_BONUS=${LENGTH_BONUS:-0}
 # every episode's camera frames as the model saw them turn by turn, training's and validation's, one file per episode
 # in RUN/frames/<UTC hour>/<episode uid>.zip (JPEG q90: ~1.7 MiB per LIBERO episode, ~3 GB per step); false: none
 SAVE_FRAMES=${SAVE_FRAMES:-true}
@@ -68,6 +73,11 @@ MAX_MODEL_LEN=$((MAX_PROMPT + MAX_RESPONSE))
 source "$ROOT/examples/models/qwen3_8_27b_pear/qwen3_8_27b.sh"
 
 # ---- derived ----
+if ! [[ $LENGTH_BONUS =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] ||
+  ! awk -v bonus="$LENGTH_BONUS" 'BEGIN { exit !(bonus <= 0.5) }'; then
+  echo "LENGTH_BONUS=$LENGTH_BONUS: a number from 0 to 0.5"
+  exit 1
+fi
 case "$FREEZE_VISION" in
   true | false) ;;
   *)
@@ -121,6 +131,7 @@ TRAINER_ARGS=(
   trainer.test_freq="$TEST_FREQ"
   trainer.val_before_train="$VAL_BEFORE_TRAIN"
   trajectory_dump.group_fraction="$DUMP_FRACTION"
+  length_bonus="$LENGTH_BONUS"
   episode_frames.save="$SAVE_FRAMES"
   trainer.total_training_steps="$STEPS"
   trainer.total_epochs="$EPOCHS"

@@ -24,6 +24,14 @@ algorithm:
     bypass_mode: true
     loss_type: reinforce
     score_centering: true
+# λ of the length bonus of a group's successful episodes: GRPO's reward of a success is 1 + λ (0.5 - (L - Lmin) /
+# (Lmax - Lmin)), in [1 - λ/2, 1 + λ/2], with L its episode's generated tokens (thinking and answers, no
+# observation) and Lmin, Lmax its group's successes' fewest and most; a group of fewer than two successes, or of
+# successes of one length, keeps 1. A failure's reward stays 0, and so does every success metric: the DAPO filter
+# judges the groups by success, so an all-success group is evicted as before (the std normalization would turn its
+# length differences into full advantages). Shaped once per trained group, before its advantages
+# (PearTrainerMixin._shape_scores); no validation episode is. 0: off, the rewards are the successes; at most 0.5
+length_bonus: 0.0
 
 trainer:
   node_label: trainer  # the Ray resource of the machines the actor goes to (scripts/start_ray_node.sh)

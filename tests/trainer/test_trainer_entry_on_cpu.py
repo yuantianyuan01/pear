@@ -111,6 +111,7 @@ TRAINING_OVERRIDES = [
     "algorithm.rollout_correction.bypass_mode=True",
     "algorithm.rollout_correction.loss_type=reinforce",
     "algorithm.rollout_correction.score_centering=True",
+    "+length_bonus=0.0",
     "+actor_rollout_ref.actor.policy_loss.rollout_correction.bypass_mode=True",
     "+actor_rollout_ref.actor.policy_loss.rollout_correction.loss_type=reinforce",
     "+actor_rollout_ref.actor.policy_loss.rollout_correction.score_centering=True",
