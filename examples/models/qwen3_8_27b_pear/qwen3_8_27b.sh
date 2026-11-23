@@ -100,11 +100,22 @@ configure_b200_colocated() {
   configure_b200
   GPUS_PER_NODE=8
   FSDP_SIZE=8
+  # a replica's share of its GPU
+  COLOCATED_MEMORY=0.85
+  # SP 4 holds an update up to a trajectory of about 212k tokens beside the replicas' weights (measured on 8 machines,
+  # tmp/mem256_probe: 228k left 1 GiB of the 178, 260k ran out of memory); a longer one runs at SP 8 (260k: 145 GiB, the
+  # same training tokens a second a GPU), its replicas at 0.84 of their GPUs (GPU 0 carries 5.8 GiB of other processes,
+  # and SP 8's update leaves 1.2 GiB more resident while they generate)
+  if [ "$MAX_MODEL_LEN" -gt 212096 ]; then
+    SP=8
+    TOK_PER_GPU=$(((MAX_MODEL_LEN + SP - 1) / SP))
+    COLOCATED_MEMORY=0.84
+  fi
   COLOCATE_ARGS=(
     actor_rollout_ref.hybrid_engine=true
     trainer.v1.trainer_mode=colocate_async
     actor_rollout_ref.rollout.enable_sleep_mode=true
-    actor_rollout_ref.rollout.gpu_memory_utilization=0.85
+    actor_rollout_ref.rollout.gpu_memory_utilization="$COLOCATED_MEMORY"
   )
 }
 

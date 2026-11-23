@@ -10,6 +10,9 @@ tools:
       # its servers: one per slot the rollout (or colocated) machines offer as libero (scripts/start_ray_node.sh)
       log_dir: ${oc.env:PEAR_LOG_DIR}  # the servers' logs and the tool's call log (the recipe: $RUN/sim)
       processes_per_server: 10  # an episode each
+      # its episodes stop at 160k response tokens, the budget it trained at, under a longer run budget (MAX_RESPONSE) that
+      # galaxea_dojo's long tasks take
+      response_budget: 160000
   - class_name: pear.envs.tool.EnvironmentTool
     config:
       type: native
