@@ -1,5 +1,6 @@
 # The cap on a turn's thinking (a tool config's turn_think_cap and turn_answer_allowance): a turn that reaches it gets
-# PearAgentLoop.THINK_CLOSE, untrained, then its answer; verl's own generating state runs on a scripted server
+# PearAgentLoop.THINK_CLOSE, untrained, which opens the json block, then its answer inside the block; verl's own
+# generating state runs on a scripted server
 import asyncio
 import json
 import os
@@ -34,6 +35,7 @@ LONG_THINKING = "The bowl is left of the plate, so " * 10  # past the cap, never
 # the same after a draft of an action, which a parse of the thinking alone would take for the answer
 DRAFTING = "A first idea, ```json\n" + json.dumps(GRASP) + "\n```, but " + LONG_THINKING
 ANSWER = "\n```json\n" + json.dumps(REACH) + "\n```"  # what follows a turn's thinking
+CAPPED_ANSWER = json.dumps(REACH) + "\n```"  # what follows THINK_CLOSE, whose json block it goes on with and closes
 THINK_CLOSE = PearAgentLoop.THINK_CLOSE.format(think_end="</think>")
 MIXED_TOOL_CONFIG = REPO / "examples/models/qwen3_8_27b_pear/train/libero_galaxea_dojo_tool_config.yaml"
 
@@ -170,11 +172,11 @@ def no_turn_log(monkeypatch):
 
 
 def test_a_turn_cut_in_its_thinking_gets_the_close_untrained_then_its_answer_which_is_parsed():
-    harness = CapHarness([DRAFTING, ANSWER], ReachingTool())
+    harness = CapHarness([DRAFTING, CAPPED_ANSWER], ReachingTool())
 
     state, agent_data = harness.turn()
 
-    cut, close, answer = tokens(DRAFTING)[:CAP], tokens(THINK_CLOSE), tokens(ANSWER)
+    cut, close, answer = tokens(DRAFTING)[:CAP], tokens(THINK_CLOSE), tokens(CAPPED_ANSWER)
     assert len(cut) == CAP and THINK_END_ID not in cut
     # the thinking at the cap; the answer after the close, in the allowance
     assert harness.server.requests == [(tokens(PROMPT), CAP), (tokens(PROMPT) + cut + close, ALLOWANCE)]
@@ -187,16 +189,53 @@ def test_a_turn_cut_in_its_thinking_gets_the_close_untrained_then_its_answer_whi
     assert (agent_data.response_topk_ids[:CAP] == 7).all() and (
         agent_data.response_topk_ids[CAP + len(close) :] == 7
     ).all()
-    # one assistant turn of one message, whose action is the json block after the close, not the thinking's draft
+    # one assistant turn of one message, whose action is the json block the close opened, not the thinking's draft
     assert state == AgentState.PROCESSING_TOOLS
     assert [json.loads(call.arguments) for call in agent_data.tool_calls] == [REACH]
     assert agent_data.assistant_turns == 1
-    text = decoded(cut) + THINK_CLOSE + ANSWER
+    text = decoded(cut) + THINK_CLOSE + CAPPED_ANSWER
     assert [(message["role"], message["content"]) for message in agent_data.messages[1:]] == [("assistant", text)]
     # the turn as the dump and the metrics have it: the close in its text, in none of its generated or thinking tokens
     [turn] = harness.loop.turns
     assert decoded(turn["token_ids"]) == text
     assert (turn["think_capped"], turn["gen_tokens"], turn["think_tokens"]) == (True, CAP + len(answer), CAP)
+
+
+def test_a_capped_answer_of_only_the_object_and_the_closing_fence_parses_to_its_action():
+    harness = CapHarness([LONG_THINKING, CAPPED_ANSWER], ReachingTool())
+
+    state, agent_data = harness.turn()
+
+    # the answer the parser reads, after the close's </think>, is one block: the close's opening fence, the model's
+    # object and its closing fence
+    assert decoded(agent_data.response_ids).rpartition("</think>")[2] == "\n\n```json\n" + json.dumps(REACH) + "\n```"
+    assert (state, harness.loop.end_reason) == (AgentState.PROCESSING_TOOLS, None)
+    assert [call.arguments for call in agent_data.tool_calls] == [json.dumps(REACH)]
+    assert (harness.loop.turns[-1]["think_capped"], harness.loop.turns[-1]["parse_failure"]) == (True, None)
+
+
+@pytest.mark.parametrize(
+    "answer, action, parse_failure",
+    [
+        # with the action and the closing fence: the parse finds the block the repeat opens, an opening fence with no
+        # object after it (the close's) being no block
+        ("```json\n" + json.dumps(REACH) + "\n```", REACH, None),
+        # without an action: no block, the parse failure of any answer without one, which ends the episode
+        ("```json\nReach for the bowl.", None, "no ```json block found"),
+    ],
+)
+def test_a_capped_answer_that_repeats_the_opening_fence_parses_as_any_answer_does(answer, action, parse_failure):
+    harness = CapHarness([LONG_THINKING, answer], ReachingTool())
+
+    state, agent_data = harness.turn()
+
+    assert decoded(agent_data.response_ids).rpartition("</think>")[2] == "\n\n```json\n" + answer
+    if action is None:
+        assert (state, harness.loop.end_reason, agent_data.tool_calls) == (AgentState.TERMINATED, EndReason.PARSE, [])
+    else:
+        assert (state, harness.loop.end_reason) == (AgentState.PROCESSING_TOOLS, None)
+        assert [json.loads(call.arguments) for call in agent_data.tool_calls] == [action]
+    assert (harness.loop.turns[-1]["think_capped"], harness.loop.turns[-1]["parse_failure"]) == (True, parse_failure)
 
 
 def test_a_turn_that_closes_its_thinking_within_the_cap_is_one_generation_as_without_a_cap():
@@ -243,7 +282,7 @@ def test_a_turn_cut_in_its_answer_goes_on_in_the_allowance_with_nothing_injected
 
 
 def test_the_answer_after_the_close_has_the_allowance_or_the_rest_of_the_budget_if_less():
-    harness = CapHarness([LONG_THINKING, ANSWER], ReachingTool())
+    harness = CapHarness([LONG_THINKING, CAPPED_ANSWER], ReachingTool())
     close = tokens(THINK_CLOSE)
     used = BUDGET - CAP - len(close) - 10  # 10 tokens left after the close: fewer than the answer's
 
@@ -345,7 +384,7 @@ class EpisodeHarness(CapHarness):
 def test_an_episode_reports_its_capped_turns_and_counts_no_close_in_its_turns_tokens(monkeypatch, tmp_path):
     # the first turn's thinking reaches the cap, the second closes in time
     second = "Close the gripper.</think>\n```json\n" + json.dumps(GRASP) + "\n```"
-    harness = EpisodeHarness(monkeypatch, tmp_path, [LONG_THINKING, ANSWER, second])
+    harness = EpisodeHarness(monkeypatch, tmp_path, [LONG_THINKING, CAPPED_ANSWER, second])
 
     output = harness.run()
 
@@ -359,14 +398,14 @@ def test_an_episode_reports_its_capped_turns_and_counts_no_close_in_its_turns_to
         "rollout/think_cap/by_env/ReachingEnv/capped_turn_frac": 0.5,
     }
     assert output.extra_fields["turn_tokens"] == {
-        "generated": [CAP + len(tokens(ANSWER)), len(tokens(second))],
+        "generated": [CAP + len(tokens(CAPPED_ANSWER)), len(tokens(second))],
         "thinking": [CAP, len("Close the gripper.")],
     }
     # the dump and the turn log mark the capped turn, whose text has the close
     with open(tmp_path / PearAgentLoop.DUMP_DIR_NAME / f"episodes-{host_pid()}.jsonl") as dump_file:
         [episode] = [json.loads(line) for line in dump_file]
     assert [(turn["think_capped"], turn["text"]) for turn in episode["turns"]] == [
-        (True, LONG_THINKING[:CAP] + THINK_CLOSE + ANSWER),
+        (True, LONG_THINKING[:CAP] + THINK_CLOSE + CAPPED_ANSWER),
         (False, second),
     ]
     with open(os.path.join(tmp_path, f"turns_{host_pid()}.jsonl")) as turn_log:

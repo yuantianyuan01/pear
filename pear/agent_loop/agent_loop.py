@@ -53,9 +53,12 @@ class PearAgentLoop(ToolAgentLoop):
     # the color codes around the server's title in the first line of a RayTaskError's message
     RAY_COLOR = re.compile(r"\x1b\[\d+m")
     # what closes the thinking of a turn at its tool's cap (turn_think_cap): a thinking budget's closing sentence, then
-    # {think_end} (the family's THINK_END) between newlines, as the chat template puts it before an answer
+    # {think_end} (the family's THINK_END) between newlines, as the chat template puts it before an answer, then the
+    # opening of the protocol's json block (JsonBlockProtocol), so that the answer starts inside it: the model writes
+    # the action and the closing fence, and the parse of the whole turn reads the three as one block
     THINK_CLOSE = (
         "\n\nConsidering the limited time, I have to give the action based on the thinking so far now.\n{think_end}\n\n"
+        "```json\n"
     )
 
     def __init__(self, *args, **kwargs) -> None:
