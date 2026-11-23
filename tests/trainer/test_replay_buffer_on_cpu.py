@@ -226,6 +226,34 @@ def test_async_dapo_reports_the_pass_rates_of_the_groups_it_judged(tq_init, part
         _clear_partition(partition_id)
 
 
+def test_the_judged_groups_reach_the_task_sampler_by_the_task_their_prompt_is_tagged_with(tq_init, partition_id):
+    # two groups the trainer tagged with their row's task under task sampling (the tag merged into the prompt's, as the
+    # rollout's status updates are), and one dispatched before task sampling was on, which no task is credited with
+    tagged = {
+        "Manipulate-v0/grip_move": PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[1.0, 1.0]),
+        "Manipulate-v0/move/grasped": PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 1.0]),
+    }
+    untagged = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[1.0, 0.0])
+    _produce(partition_id, [*tagged.values(), untagged]).join_and_check()
+    for task, spec in tagged.items():
+        tq.kv_put(key=spec.uid, partition_id=partition_id, tag={"task": task})
+    rb = _replay_buffer(
+        lambda num_prompts, **kwargs: num_prompts,  # the evicted group's replacement never comes
+        rollout_n=2,
+        trainer_mode="colocate_async",
+        filter_groups_metric="acc",
+    )
+    recorded = []
+    rb.record_group = lambda task, values: recorded.append((task, values))  # as the trainer wires its task sampler
+    try:
+        batch, _ = rb.sample(global_steps=1, partition_id=partition_id, batch_size=2)
+        # the all-success group is evicted after its outcome is counted
+        assert _uids_of(batch.keys) == {tagged["Manipulate-v0/move/grasped"].uid, untagged.uid}
+        assert sorted(recorded) == [("Manipulate-v0/grip_move", [1.0, 1.0]), ("Manipulate-v0/move/grasped", [0.0, 1.0])]
+    finally:
+        _clear_partition(partition_id)
+
+
 def test_the_pass_rates_are_also_reported_over_each_tool_s_groups(tq_init, partition_id):
     arm = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[1.0, 0.0])
     arm_solved = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[1.0, 1.0])

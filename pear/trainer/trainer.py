@@ -1,4 +1,5 @@
 import json
+import os
 import pkgutil
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,7 @@ from pear.agent_loop.episode import EndReason
 from pear.envs.tool import EnvironmentTool
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.trainer.replay_buffer import PearReplayBuffer
+from pear.trainer.task_sampler import TaskSampler
 from pear.utils.logging_utils import get_logger
 from verl.protocol import DataProto
 from verl.trainer.ppo.v1 import AgentLoopManagerTQ, PPOTrainer, get_trainer_cls
@@ -24,6 +26,7 @@ from verl.trainer.ppo.v1.trainer_base import marked_timer
 from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
 from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
 from verl.utils import tensordict_utils as tu
+from verl.utils.dataset.rl_dataset import collate_fn
 from verl.workers.rollout.llm_server import LLMServerManager
 
 logger = get_logger(__name__, default_level="INFO")  # what a resume restored belongs to a run's log
@@ -131,13 +134,17 @@ class SessionCapMixin:
 
 class PearTrainerMixin(SessionCapMixin):
     """What PEAR's trainers do on top of a verl trainer of a mode: the replay buffer refills the rollout by the room the
-    session caps leave, a resumed run finishes the prompt groups that were in flight at its checkpoint, and the rewards
-    of a group's successes get its length bonus (length_bonus)."""
+    session caps leave, a resumed run finishes the prompt groups that were in flight at its checkpoint, the rewards of
+    a group's successes get its length bonus (length_bonus), and with task_sampling the rows of the adapted env classes
+    are drawn by the weights of their tasks (TaskSampler), which the judged groups update."""
 
     # verl's in-flight statuses and the one of a restored group still waiting for room under the session cap
     INFLIGHT_PROMPT_STATUSES = (*PPOTrainer.INFLIGHT_PROMPT_STATUSES, PearReplayBuffer.QUEUED_STATUS)
     ERROR_KEY_LIMIT = 5  # trajectories an error names at most
     MAX_LENGTH_BONUS = 0.5  # λ: a success's reward stays at 1 - λ/2 or more, above a failure's 0
+    TASK_SAMPLER_FILE = "task_sampler.json"  # the task sampler's state, in a checkpoint's step folder
+    # with task_sampling.enable, built with the dataset (_init_dataloader); without, the dataloader draws the rows
+    task_sampler: TaskSampler | None = None
 
     def __init__(self, config: DictConfig) -> None:
         # trainer.v1.trainer_mode names the verl trainer whose config a run reads: the one this trainer extends
@@ -154,6 +161,9 @@ class PearTrainerMixin(SessionCapMixin):
         # normalization turns into full-size advantages
         if length_bonus > 0.0 and not config.algorithm.filter_groups.enable:
             raise ValueError(f"length_bonus={length_bonus} requires algorithm.filter_groups.enable=true")
+        # the task sampler counts the outcomes of the groups the DAPO filter judges
+        if config.task_sampling.enable and not config.algorithm.filter_groups.enable:
+            raise ValueError("task_sampling.enable=true requires algorithm.filter_groups.enable=true")
 
         super().__init__(config)
         # restored in-flight prompt groups the refill sends first, under the session cap
@@ -162,6 +172,76 @@ class PearTrainerMixin(SessionCapMixin):
         self._restored_keys: set[str] = set()
         # the launch's progress tracker, which the runner claimed as the launch began (PearTaskRunner.run)
         self.progress_tracker: ray.actor.ActorHandle | None = None
+
+    def _init_dataloader(self) -> None:
+        super()._init_dataloader()
+        if not self.config.task_sampling.enable:
+            return
+
+        # an episode row's tool, its one env class, names its task (BaseEnv.task_name) from its env args
+        extra_infos = list(self.train_dataset.dataframe["extra_info"])
+        families = [extra_info["tool_selection"][0] for extra_info in extra_infos]
+        env_classes = {family: pkgutil.resolve_name(family) for family in set(families)}
+        tasks = [
+            env_classes[family].task_name(json.loads(extra_info["env"]))
+            for family, extra_info in zip(families, extra_infos, strict=True)
+        ]
+        task_sampling = self.config.task_sampling
+        self.task_sampler = TaskSampler(
+            tasks,
+            list(self.train_dataset.dataframe["data_source"]),
+            families,
+            group_size=self.config.actor_rollout_ref.rollout.n,
+            adapted_families=list(task_sampling.env_classes),
+            decay=float(task_sampling.decay),
+            prior_strength=float(task_sampling.prior_strength),
+            epsilon=float(task_sampling.epsilon),
+            seed=int(task_sampling.seed),
+        )
+        # the replay buffer, built before the dataset, hands the sampler the outcome of each group it judges
+        self.replay_buffer.record_group = self.task_sampler.record_group
+        logger.info(
+            "Task sampling over the %d tasks of %s; the rows of %s drawn uniformly",
+            len(self.task_sampler.tasks),
+            list(task_sampling.env_classes),
+            sorted(set(families) - set(task_sampling.env_classes)),
+        )
+
+    def _next_dataloader_batch(self) -> dict:
+        if self.task_sampler is None:
+            return super()._next_dataloader_batch()
+
+        # rows the task sampler draws, in place of the dataloader's pass over them
+        rows = self.task_sampler.draw(self.config.data.gen_batch_size)
+        return collate_fn([self.train_dataset[row] for row in rows])
+
+    def _prompt_tags(self, batch: TensorDict) -> list[dict]:
+        tags = super()._prompt_tags(batch)
+        if self.task_sampler is None:
+            return tags
+
+        # the task the replay buffer credits the group's outcome to (TaskSampler.record_group)
+        extra_infos = tu.get(batch, "extra_info")
+        if not isinstance(extra_infos, list):  # one value stored for every row of the batch
+            extra_infos = [extra_infos] * len(batch)
+        for tag, extra_info in zip(tags, extra_infos, strict=True):
+            tag["task"] = self.task_sampler.row_tasks[extra_info["index"]]
+
+        return tags
+
+    def on_step_begin(self) -> None:
+        if self.task_sampler is not None:  # a step of the policy ages the tasks' counted outcomes
+            self.task_sampler.decay()
+        super().on_step_begin()
+
+    def _save_checkpoint(self) -> None:
+        # before verl's save, which marks the checkpoint complete last (latest_checkpointed_iteration.txt)
+        if self.task_sampler is not None:
+            folder = os.path.join(self.config.trainer.default_local_dir, f"global_step_{self.global_steps}")
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, self.TASK_SAMPLER_FILE), "w") as f:
+                json.dump(self.task_sampler.state_dict(), f, indent=1)
+        super()._save_checkpoint()
 
     def fit(self, agent_loop_manager: AgentLoopManagerTQ) -> None:
         # on the launch's tracker, which its runner claimed (progress_tracker): the launch's episodes end from here on
@@ -174,6 +254,35 @@ class PearTrainerMixin(SessionCapMixin):
         # the trajectories the checkpoint's transfer queue holds, which an earlier launch's agent loops stored
         items = tq.kv_list(partition_id="train").get("train", {})
         self._restored_keys = {key for key, tag in items.items() if not tag.get("is_prompt", False)}
+
+        if self.task_sampler is not None:
+            self._load_task_sampler()
+
+    def _load_task_sampler(self) -> None:
+        """The task sampler's state: that of the checkpoint resumed from (verl's _load_checkpoint finds its folder), or
+        task_sampling.warm_start without one in the checkpoint (a run's first launch with task sampling)."""
+        path = None
+        if self.global_steps > 0:  # 0 without a checkpoint to resume from
+            trainer_config = self.config.trainer
+            folder = (
+                trainer_config.resume_from_path
+                if trainer_config.resume_mode == "resume_path"
+                else os.path.join(trainer_config.default_local_dir, f"global_step_{self.global_steps}")
+            )
+            if os.path.exists(os.path.join(folder, self.TASK_SAMPLER_FILE)):
+                path = os.path.join(folder, self.TASK_SAMPLER_FILE)
+        if path is None:
+            if self.config.task_sampling.warm_start is None:
+                raise ValueError(
+                    f"task_sampling.enable=true starts from the {self.TASK_SAMPLER_FILE} of the checkpoint resumed from "
+                    "or from task_sampling.warm_start (python -m pear.trainer.task_sampler): no checkpoint has one and "
+                    "warm_start is unset"
+                )
+            path = self.config.task_sampling.warm_start
+
+        with open(path) as f:
+            dropped = self.task_sampler.load_state_dict(json.load(f))
+        logger.info("Task sampler state from %s; dropped the counts of %d tasks no adapted row has", path, len(dropped))
 
     def _reissue_prompt_groups(self, inflight_uids: list[str], items: dict[str, dict], partition_id: str) -> int:
         """Run the sessions that checkpointed in-flight prompt groups had not stored, under the session cap when one is
@@ -367,7 +476,8 @@ class PearTrainerMixin(SessionCapMixin):
         """verl's metrics of the step with PEAR's: the rollout of the episodes that ended since the previous step was
         logged, as the progress panel counts them, with their grounding and movement (rollout/*,
         pear.monitor.rollout_window.window_stats), the generation per assistant turn of the batch's trajectories
-        (turn_token_metrics) and the run's nodes (training/nnodes)."""
+        (turn_token_metrics), the run's nodes (training/nnodes) and with task_sampling the task sampler's
+        (task_sampling/*, TaskSampler.metrics)."""
         super()._compute_metrics(batch, metrics, timing_raw, global_steps, epoch)
 
         # the step's window ends here: an episode that ends from now on is the next step's
@@ -425,6 +535,8 @@ class PearTrainerMixin(SessionCapMixin):
 
         # a series of runs resumed on another number of nodes shows where it changed
         metrics["training/nnodes"] = self.config.trainer.nnodes
+        if self.task_sampler is not None:
+            metrics.update(self.task_sampler.metrics())
 
     @staticmethod
     def turn_token_metrics(turn_tokens: list[dict[str, list[int]]]) -> dict[str, float]:

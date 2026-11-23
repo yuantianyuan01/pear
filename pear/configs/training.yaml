@@ -32,6 +32,22 @@ algorithm:
 # length differences into full advantages). Shaped once per trained group, before its advantages
 # (PearTrainerMixin._shape_scores); no validation episode is. 0: off, the rewards are the successes; at most 0.5
 length_bonus: 0.0
+# task-adaptive sampling (pear.trainer.task_sampler.TaskSampler): the trainer draws the training rows itself, each
+# family (a row's env class) at its share of the rows, so the episode files' mix of the families stays. An env class of
+# env_classes draws its tasks by weight: with probability epsilon a task uniformly among its tasks, otherwise by the
+# posterior probability that a group of the task is mixed (successes and failures both, the groups the DAPO filter
+# keeps), whose successes and failures come from its groups the filter judges; the other env classes draw their rows
+# uniformly. Off: the dataloader's uniform pass over the rows
+task_sampling:
+  enable: false
+  env_classes: []  # the adapted env classes, as the episode files name them (env_class)
+  epsilon: 0.15  # the share of an adapted family's draws spread evenly over its tasks
+  decay: 0.9  # a step's discount of a task's counted outcomes: a memory of about 1 / (1 - decay) steps
+  prior_strength: 2.0  # episodes: of its data source's pass rate a task starts from, of its family's a data source
+  seed: 0  # of the draws, whose generator a checkpoint keeps
+  # the state a launch starts from when the checkpoint it resumes from has none (python -m pear.trainer.task_sampler
+  # writes one from a run's EPISODE_END lines); a checkpoint's own state goes before it
+  warm_start: null
 
 trainer:
   node_label: trainer  # the Ray resource of the machines the actor goes to (scripts/start_ray_node.sh)
