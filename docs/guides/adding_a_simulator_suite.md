@@ -193,10 +193,11 @@ is the suite's or the family's (LIBERO's `MAX_STEP_N_BY_SUITE`); the model is to
 - A GPU simulator gets machines of its own: a role in `scripts/start_ray_node.sh` that checks the family's paths and
   offers a Ray resource named after the family, which `SERVER_RESOURCES` names. For a stateless family,
   `python -m pear.sim.checker` runs one call outside the training.
-- The tool config names `pear.envs.tool.EnvironmentTool` with the env class and the family's keys; an episode file
-  names the env class, the `data_source` key its metrics are split by, and the env arguments as lists or ranges
-  (`pear/envs/libero/configs/libero_goal_val.json`). A task out of the pool is left out of the episode files, not
-  deleted from the code.
+- The tool config names `pear.envs.tool.EnvironmentTool` with the env class and the family's keys, and may cap the
+  family's episodes (`response_budget`) and the thinking of each turn (`turn_think_cap` with `turn_answer_allowance`:
+  `PearAgentLoop.THINK_CLOSE`); an episode file names the env class, the `data_source` key its metrics are split by,
+  and the env arguments as lists or ranges (`pear/envs/libero/configs/libero_goal_val.json`). A task out of the pool is
+  left out of the episode files, not deleted from the code.
 - Metrics follow from the tool config's env classes; a one-arm family (an `arm` and a `gripper` part, as
   `ONE_ARM_PARTS` in `pear/monitor/behavior.py`) also gets the move outcomes. Decision frames are saved under the run's
   `frames/`, and a frame must be RGB or grayscale.

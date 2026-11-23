@@ -43,8 +43,8 @@ class TurnHarness:
         monkeypatch.setattr(ToolAgentLoop, "_handle_generating_state", generation)
         self.loop = object.__new__(PearAgentLoop)
         self.loop.config = types.SimpleNamespace(run_dir=run_dir)
-        self.loop.response_budget = RESPONSE_LENGTH
-        self.agent_data = types.SimpleNamespace(response_mask=[])
+        self.loop.response_budget, self.loop.think_cap = RESPONSE_LENGTH, None  # no cap on a turn's thinking
+        self.agent_data = types.SimpleNamespace(messages=[], response_mask=[])
 
     def run(self) -> None:
         asyncio.run(self.loop._handle_generating_state(self.agent_data, {}))

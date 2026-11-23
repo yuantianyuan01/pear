@@ -31,6 +31,7 @@ def ended(uid: str, success: bool, end_reason: str = "env", task: str = "task_1"
         "frames": frames,
         "turn_coords": [],
         "moves": [],
+        "capped_turns": 0,
     }
 
 
@@ -228,7 +229,11 @@ def by_definition(records: list[dict], window_start: int, rollout_n: int, prior_
         "invalid_starts": 0,  # the records' groups: each played its start (add_invalid_start has the refused ones)
         "tasks": tasks,
         # of episodes without a turn: the counts of the run's env class alone
-        "behavior": {"rollout/grounding/by_env/LiberoEnv/turns": 0, "rollout/move/by_env/LiberoEnv/actions": 0},
+        "behavior": {
+            "rollout/grounding/by_env/LiberoEnv/turns": 0,
+            "rollout/move/by_env/LiberoEnv/actions": 0,
+            "rollout/think_cap/by_env/LiberoEnv/capped_episodes": 0,
+        },
     }
 
 

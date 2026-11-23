@@ -37,6 +37,15 @@ class EnvironmentTool(BaseTool):
         self.client = pkgutil.resolve_name(self.env_class.CLIENT_CLASS_PATH)(self.env_class)  # its kind's client
         self.log_path = Path(str(config["log_dir"])) / f"actions_{host_pid()}.jsonl"
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        # a cap on the thinking of each turn, which the agent loop reads (PearAgentLoop._handle_generating_state): the
+        # tokens a turn thinks before a forced close (turn_think_cap) and its answer's after it (turn_answer_allowance),
+        # both or neither (no cap)
+        think_cap = {key: config[key] for key in ("turn_think_cap", "turn_answer_allowance") if key in config}
+        if think_cap and (len(think_cap) != 2 or not all(type(n) is int and n > 0 for n in think_cap.values())):
+            raise ValueError(
+                f"{config['env_class']}: turn_think_cap and turn_answer_allowance go together, each a positive "
+                f"number of tokens, not {think_cap}"
+            )
 
         super().__init__(config, tool_schema)
 

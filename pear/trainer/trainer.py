@@ -393,7 +393,8 @@ class PearTrainerMixin(SessionCapMixin):
         # others (among training/rollout_failure/evicted_samples): 0 while every start is played
         metrics["rollout/invalid_starts"] = stats["invalid_starts"]
         # the grounding in the turns' thinking and the actions' movement (rollout/grounding/*, rollout/move/*), over
-        # every env class and each of the tool config's (by_env/<class>/, with its counts), each ratio left out when
+        # every env class and each of the tool config's (by_env/<class>/, with its counts), and each env class's turns
+        # whose thinking was closed at its tool's cap (rollout/think_cap/by_env/<class>/), each ratio left out when
         # the window has no turn or action it reads; an episode's turns and actions count whole in the step where it
         # ended, so behind a per-policy-version analysis, its failures most (pear.monitor.behavior)
         metrics.update(stats["behavior"])
@@ -430,7 +431,8 @@ class PearTrainerMixin(SessionCapMixin):
         """The generation of a batch's trajectories, from the turn_tokens of each (PearAgentLoop.run): the generated and
         the thinking tokens of an assistant turn, mean and median over the batch's turns; the thinking of the first
         turns and of the later ones; the share of the turns that never closed their thinking, every token of which
-        counts as thinking; and the assistant turns of a trajectory."""
+        counts as thinking (one the agent loop's THINK_CLOSE closed is closed); and the assistant turns of a
+        trajectory."""
         generated = np.array([n for tokens in turn_tokens for n in tokens["generated"]])
         thinking = np.array([n for tokens in turn_tokens for n in tokens["thinking"]])
         later_thinking = [n for tokens in turn_tokens for n in tokens["thinking"][1:]]

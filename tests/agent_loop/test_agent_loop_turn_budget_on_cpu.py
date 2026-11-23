@@ -36,14 +36,14 @@ class TurnHarness:
         monkeypatch.setattr(ToolAgentLoop, "_handle_generating_state", self.generation)
 
         self.loop = object.__new__(PearAgentLoop)
-        self.loop.response_budget = RESPONSE_LENGTH
+        self.loop.response_budget, self.loop.think_cap = RESPONSE_LENGTH, None  # no cap on a turn's thinking
         self.loop.end_reason = None
         self.loop.episode, self.loop.seen_state, self.loop.turns, self.loop.turn_coords = Episode({}), None, [], []
         self.loop.think_end_id = THINK_END_ID
         self.loop.tokenizer = types.SimpleNamespace(decode=lambda token_ids: "x" * len(token_ids))
         self.loop.tool_parser = types.SimpleNamespace(THINK_END="</think>")
         self.agent_data = types.SimpleNamespace(
-            response_mask=[1] * USED, response_ids=[], tool_calls=["the action"], extra_fields={}
+            messages=[], response_mask=[1] * USED, response_ids=[], tool_calls=["the action"], extra_fields={}
         )
 
     def run(self) -> AgentState:

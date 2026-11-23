@@ -192,3 +192,23 @@ def test_each_family_names_the_task_of_an_episode():
         RoboDojoEnv: "stack_bowls",
         RoboLabEnv: "BananaInBowlTask",
     }
+
+
+@pytest.mark.parametrize(
+    "think_cap",
+    [
+        {"turn_think_cap": 6144},
+        {"turn_answer_allowance": 1024},
+        {"turn_think_cap": 0, "turn_answer_allowance": 1024},
+        {"turn_think_cap": 6144, "turn_answer_allowance": "1024"},
+        {"turn_think_cap": True, "turn_answer_allowance": 1024},
+    ],
+    ids=["no allowance", "no cap", "a cap of 0", "an allowance in text", "a cap of True"],
+)
+def test_a_tool_config_caps_a_turn_s_thinking_with_both_keys_each_a_positive_number_of_tokens(think_cap, tmp_path):
+    config = {"env_class": f"{LiberoEnv.__module__}.{LiberoEnv.__qualname__}", "log_dir": str(tmp_path)}
+    capped = {"turn_think_cap": 6144, "turn_answer_allowance": 1024}
+    assert EnvironmentTool({**config, **capped}).config == {**config, **capped}  # the agent loop reads them there
+
+    with pytest.raises(ValueError, match="turn_think_cap and turn_answer_allowance go together"):
+        EnvironmentTool({**config, **think_cap})

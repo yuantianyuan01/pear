@@ -244,7 +244,8 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
         2: [("split", True, "env"), ("restored", True, "env")],
         4: [("won", True, "env"), ("won", True, "env")],
     }
-    # each with two turns, the first grounded, and one action: 5 cm (3, 4) with a turn
+    # each with two turns, the first grounded, and one action: 5 cm (3, 4) with a turn; the "won" group's second
+    # turns closed at the cap of their thinking
     moved = move(
         {"arm": {"x": 3.0, "y": 4.0, "z": 0.0, "roll": 0.1, "pitch": 0.0, "yaw": 0.0}, "gripper": {"width": 0.0}},
         12,
@@ -260,6 +261,7 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
                 "end_reason": end_reason,
                 "turn_coords": [3, 0],
                 "moves": [moved],
+                "capped_turns": int(uid == "won"),
                 "env_class": "LiberoEnv",
                 "frames": "saved",
             }
@@ -365,6 +367,9 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
         },
         "rollout/grounding/by_env/LiberoEnv/turns": 4,
         "rollout/move/by_env/LiberoEnv/actions": 2,
+        # no turn of the step's episodes closed at the cap of its thinking
+        "rollout/think_cap/by_env/LiberoEnv/capped_episodes": 0,
+        "rollout/think_cap/by_env/LiberoEnv/capped_turn_frac": 0.0,
     }
     # every step's are window_stats of the launch's episodes since the step before, each counted once
     launch = []
@@ -393,7 +398,9 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
         )
         assert ("rollout/success_rate" in data) == (stats["finished"] > 0)
         behavior = {
-            key: value for key, value in data.items() if key.startswith(("rollout/grounding/", "rollout/move/"))
+            key: value
+            for key, value in data.items()
+            if key.startswith(("rollout/grounding/", "rollout/move/", "rollout/think_cap/"))
         }
         assert behavior == stats["behavior"]  # none in a step where no episode ended
         assert not any(key.startswith("progress/") for key in data)

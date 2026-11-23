@@ -26,6 +26,7 @@ from pear.utils.system_utils import host_pid
 from verl.experimental.agent_loop.agent_loop import AgentLoopOutput
 from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
 from verl.utils.profiler import simple_timer
+from verl.utils.tokenizer.continuous_token import MergeResult
 
 logger = get_logger(__name__)
 
@@ -51,6 +52,11 @@ class PearAgentLoop(ToolAgentLoop):
     CAMERA_LABEL = re.compile(r"\[(.+)\]")
     # the color codes around the server's title in the first line of a RayTaskError's message
     RAY_COLOR = re.compile(r"\x1b\[\d+m")
+    # what closes the thinking of a turn at its tool's cap (turn_think_cap): a thinking budget's closing sentence, then
+    # {think_end} (the family's THINK_END) between newlines, as the chat template puts it before an answer
+    THINK_CLOSE = (
+        "\n\nConsidering the limited time, I have to give the action based on the thinking so far now.\n{think_end}\n\n"
+    )
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -58,6 +64,11 @@ class PearAgentLoop(ToolAgentLoop):
         # the trajectory's state (one loop instance per trajectory)
         self.tool = None  # the environment its row selects (run): one of the run's tools, a family's each, by env class
         self.response_budget: int | None = None  # the trajectory's response tokens (run): its tool's, else the run's
+        # the thinking tokens a turn may generate before THINK_CLOSE closes it, the answer's tokens after the close and
+        # THINK_CLOSE's tokens (run): its tool's turn_think_cap and turn_answer_allowance, all None for a tool without
+        self.think_cap: int | None = None
+        self.answer_allowance: int | None = None
+        self.think_close_ids: list[int] | None = None
         self.episode: Episode | None = None  # created when a run of the trajectory starts (run)
         self.end_reason: EndReason | None = None  # how the episode ended, once it has
         self.seen_state: dict[str, dict[str, float]] | None = None  # the robot's state the model's next turn reads
@@ -83,6 +94,20 @@ class PearAgentLoop(ToolAgentLoop):
         self.tool = self.tools[kwargs["extra_info"]["tool_selection"][0]]
         # a family may stop its episodes before the run's response length (its tool config's response_budget)
         self.response_budget = int(self.tool.config.get("response_budget") or self.response_length)
+        # and cap the thinking of each turn (its tool config's turn_think_cap with turn_answer_allowance, both or
+        # neither: EnvironmentTool), which only a family that thinks can
+        self.think_cap = self.tool.config.get("turn_think_cap")
+        self.answer_allowance = self.tool.config.get("turn_answer_allowance")
+        if self.think_cap is not None:
+            if self.think_end_id is None:
+                raise ValueError(
+                    f"{self.tool.env_class.__name__}'s tool config caps a turn's thinking (turn_think_cap), but the "
+                    "model's parser has no THINK_END: it does not think"
+                )
+            think_close = self.THINK_CLOSE.format(think_end=self.tool_parser.THINK_END)
+            self.think_close_ids = self.tokenizer.encode(think_close, add_special_tokens=False)
+            if self.think_close_ids.count(self.think_end_id) != 1:  # the parser reads the answer after it
+                raise ValueError(f"THINK_CLOSE {think_close!r} does not tokenize to one THINK_END token")
         # a trajectory of verl's validation (PearAgentLoopManager marks every dispatch): no part of the training's
         # progress
         validation = bool(kwargs["validation"])
@@ -133,8 +158,8 @@ class PearAgentLoop(ToolAgentLoop):
         # the episode's record for the val dumps and the evaluation's records, as a dict (verl ships extra_fields as
         # JSON); written only now: verl takes an empty extra_fields as the mark of the first generation
         output.extra_fields["episode"] = self.episode.record()
-        # each turn's generated tokens and those of its thinking, which the trainer's metrics reduce over a step's batch
-        # (PearTrainerMixin.turn_token_metrics)
+        # each turn's generated tokens and those of its thinking (THINK_CLOSE's none of either), which the trainer's
+        # metrics reduce over a step's batch (PearTrainerMixin.turn_token_metrics)
         output.extra_fields["turn_tokens"] = {
             "generated": [turn["gen_tokens"] for turn in self.turns],
             "thinking": [turn["think_tokens"] for turn in self.turns],
@@ -192,9 +217,10 @@ class PearAgentLoop(ToolAgentLoop):
         }
         logger.warning("EPISODE_END %s", record)
         if not validation:  # to the tracker of the launch, which runs in the run's directory
-            # with what the grounding and movement metrics read of the episode (pear.monitor.behavior), which the log
-            # line leaves out: the actions the environment carried out are the turns' with an action and no parse
-            # failure (an action that is none of the schema's has one), a family of one arm's alone
+            # with what the grounding, movement and thinking-cap metrics read of the episode (pear.monitor.behavior),
+            # which the log line leaves out: the actions the environment carried out are the turns' with an action and
+            # no parse failure (an action that is none of the schema's has one), a family of one arm's alone; the
+            # capped turns those whose thinking THINK_CLOSE closed
             moves = []
             if is_one_arm(self.tool.env_class.SCHEMA):
                 moves = [
@@ -202,8 +228,10 @@ class PearAgentLoop(ToolAgentLoop):
                     for turn in self.turns
                     if turn["action"] is not None and turn["parse_failure"] is None
                 ]
+            capped_turns = sum(turn["think_capped"] for turn in self.turns)
             ProgressTracker.report_trajectory(
-                self.config.run_dir, {**record, "turn_coords": self.turn_coords, "moves": moves}
+                self.config.run_dir,
+                {**record, "turn_coords": self.turn_coords, "moves": moves, "capped_turns": capped_turns},
             )
 
         if self.dumps_group(kwargs["uid"], validation, float(self.config.trajectory_dump.group_fraction)):
@@ -337,12 +365,62 @@ class PearAgentLoop(ToolAgentLoop):
     ) -> AgentState:
         # verl's response so far = every token after the initial prompt (the mask has one entry per such token, 1 for
         # generated, 0 for injected); _resume_generating left room in it, so the turn gets at least one token. A turn
-        # may use all of the episode's remaining budget: there is no cap per turn
+        # may use all of the episode's remaining budget, but in a family whose tool caps the thinking of a turn
+        # (think_cap): that many tokens at most, before it goes on to its answer
         max_tokens = self.response_budget - len(agent_data.response_mask)
+        if self.think_cap is not None:
+            max_tokens = min(max_tokens, self.think_cap)
+        think_capped = False  # THINK_CLOSE closed the turn's thinking
+        budget_spent = False  # the cap cut the turn with no room left for THINK_CLOSE and a token of answer
+        messages_n = len(agent_data.messages)  # the conversation's before the turn's
         try:
             await super()._handle_generating_state(
                 agent_data, {**sampling_params, "max_tokens": max_tokens}, ignore_termination
             )
+            # the cap cut the turn, not the episode's budget (whose end comes below): a turn cut in its thinking gets
+            # THINK_CLOSE, one cut in its answer nothing, and its answer goes on in answer_allowance tokens of the
+            # remaining budget. Without room for THINK_CLOSE and a token of answer, the episode ends by its budget,
+            # keeping nothing of THINK_CLOSE (as _resume_generating a message that does not fit)
+            close_ids = None  # what goes between the cut generation and its answer's
+            if (
+                self.think_cap is not None
+                and len(agent_data.response_ids) == max_tokens
+                and len(agent_data.response_mask) < self.response_budget
+            ):
+                close_ids = [] if self.think_end_id in agent_data.response_ids else self.think_close_ids
+                if len(agent_data.response_mask) + len(close_ids) >= self.response_budget:
+                    close_ids, budget_spent = None, True
+            if close_ids is not None:
+                think_capped, cut_ids = bool(close_ids), agent_data.response_ids
+                # THINK_CLOSE as verl merges a message into the context: mask 0, log-prob 0, a placeholder head; never
+                # trained on, its tokens count in the episode's budget
+                close = MergeResult(token_ids=agent_data.prompt_ids + close_ids, appended_token_count=len(close_ids))
+                agent_data.prompt_ids = close.token_ids
+                agent_data.response_mask, response_logprobs = self.continuous_token_builder.align_response_metadata(
+                    close, agent_data.response_mask, agent_data.response_logprobs or None
+                )
+                if agent_data.response_logprobs:
+                    agent_data.response_logprobs = response_logprobs
+                if agent_data.response_topk_ids is not None:
+                    agent_data.response_topk_ids, agent_data.response_topk_log_probs = (
+                        self.continuous_token_builder.align_response_topk(
+                            close, agent_data.response_topk_ids, agent_data.response_topk_log_probs
+                        )
+                    )
+                answer_tokens = min(self.response_budget - len(agent_data.response_mask), self.answer_allowance)
+                await super()._handle_generating_state(
+                    agent_data, {**sampling_params, "max_tokens": answer_tokens}, ignore_termination
+                )
+                agent_data.assistant_turns -= 1  # the base class counted each generation: they are one turn
+                # the whole turn, which the turn log, the trajectory dump and the parser read: the base class parsed
+                # each generation alone, with a message of each, which the turn's parse and message replace (the answer
+                # of a turn cut in it begins in the cut generation)
+                agent_data.response_ids = cut_ids + close_ids + agent_data.response_ids
+                content, agent_data.tool_calls = await self.tool_parser.extract_tool_calls(
+                    agent_data.response_ids, [self.tool.tool_schema]
+                )
+                del agent_data.messages[messages_n:]
+                agent_data.messages.append(self._build_assistant_message(content, agent_data))
         except (EngineDeadError, ActorDiedError) as exc:
             # a replica whose engine died (EngineDeadError, which its server's generate raises: a RayTaskError of it
             # here) or whose server is gone (ActorDiedError) fails at once every session the load balancer goes on
@@ -359,15 +437,17 @@ class PearAgentLoop(ToolAgentLoop):
         # the turn's text, which the turn log writes and whose thinking's pixel coordinates the grounding metrics count
         text = await self.loop.run_in_executor(None, self.tokenizer.decode, agent_data.response_ids)
         self.turn_coords.append(turn_coords(text, self.tool_parser.THINK_END))
-        self._log_turn(text)
+        self._log_turn(text, think_capped)
         token_ids = np.asarray(agent_data.response_ids, dtype=np.int32)
-        # the turn's thinking: its tokens before the last </think>, after which the parser reads the answer; all of
-        # them for a turn that never closed it (as one the budget cut); none in a family that does not think
+        # the turn's tokens the model generated, by the mask of the response's last ones: THINK_CLOSE is none of them
+        generated = np.asarray(agent_data.response_mask[len(agent_data.response_mask) - len(token_ids) :]) == 1
+        # the turn's thinking: its generated tokens before the last </think>, after which the parser reads the answer;
+        # all of them for a turn that never closed it (as one the budget cut); none in a family that does not think
         if self.think_end_id is None:
             think_tokens = 0
         else:
             think_ends = np.flatnonzero(token_ids == self.think_end_id)
-            think_tokens = int(think_ends[-1]) if think_ends.size else len(token_ids)
+            think_tokens = int(generated[: think_ends[-1]].sum()) if think_ends.size else int(generated.sum())
         # what the trajectory dump writes of the turn, its action and what the action did filled in as they come; the
         # turn's policy version is the replicas' weights at its last token (verl keeps the episode's latest)
         self.turns.append(
@@ -376,8 +456,9 @@ class PearAgentLoop(ToolAgentLoop):
                 "policy_version": agent_data.extra_fields["max_global_steps"],
                 "obs_steps": len(self.episode.actions),  # native steps executed before the observation it answers
                 "state": self.seen_state,
-                "gen_tokens": len(token_ids),
+                "gen_tokens": int(generated.sum()),
                 "think_tokens": think_tokens,
+                "think_capped": think_capped,
                 "action": None,
                 "parse_failure": None,
                 "outcome": None,
@@ -388,7 +469,7 @@ class PearAgentLoop(ToolAgentLoop):
         )
 
         # the state the base class returned is not used: the turn's outcome is read from what it left, in this order
-        if len(agent_data.response_mask) >= self.response_budget:  # this turn used up the episode's token budget
+        if budget_spent or len(agent_data.response_mask) >= self.response_budget:  # it used up the episode's budget
             self.end_reason = EndReason.BUDGET
             return AgentState.TERMINATED
 
@@ -449,10 +530,10 @@ class PearAgentLoop(ToolAgentLoop):
         # verl's are those of the tools the row selects (extra_info.tool_selection): a prompt of PEAR's renders none
         return []
 
-    def _log_turn(self, text: str) -> None:
+    def _log_turn(self, text: str, think_capped: bool) -> None:
         """Writes the turn the model just generated, its ``text``, as one JSON line in
-        $PEAR_LOG_DIR/turns_<host>-<pid>.jsonl: the episode's uid, env class, task and env args, the turn and the
-        text."""
+        $PEAR_LOG_DIR/turns_<host>-<pid>.jsonl: the episode's uid, env class, task and env args, the turn, the text
+        and whether THINK_CLOSE closed its thinking (``think_capped``: the text has THINK_CLOSE)."""
         # the reasoning can be read while the episodes run; the val dump has it only at the end of a validation
         if os.environ.get("PEAR_LOG_TURNS") == "0":  # PEAR_LOG_TURNS='0' in the workers' environment turns it off
             return
@@ -466,6 +547,7 @@ class PearAgentLoop(ToolAgentLoop):
                 "env": self.episode.env_args,
                 "turn": self.episode.num_chunks,
                 "text": text,
+                "think_capped": think_capped,
             }
             append_line(os.path.join(os.environ["PEAR_LOG_DIR"], f"turns_{host_pid()}.jsonl"), json.dumps(record))
         except Exception as exc:

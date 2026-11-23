@@ -18,3 +18,7 @@ tools:
       processes_per_gpu: ${oc.env:GALAXEA_DOJO_PROCESSES_PER_GPU,16}  # a server's processes, an episode each
       renderer: ${oc.env:GALAXEA_DOJO_RENDERER,warp}  # warp (Newton's Warp raytracer) or rtx
       log_dir: ${oc.env:PEAR_LOG_DIR}  # the servers' logs and the tool's call log (the recipe: $RUN/sim)
+      # a turn thinks 6144 tokens at most: one that reaches them gets a forced close of its thinking, untrained, then
+      # 1024 tokens for its answer (PearAgentLoop.THINK_CLOSE); LIBERO's turns think without a cap
+      turn_think_cap: 6144
+      turn_answer_allowance: 1024

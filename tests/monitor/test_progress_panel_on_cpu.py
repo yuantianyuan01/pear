@@ -236,6 +236,7 @@ def ended(uid: str, success: bool, task: str) -> dict:
         "end_reason": "env",
         "turn_coords": [1],
         "moves": [],
+        "capped_turns": 0,
         "env_class": "LiberoEnv",
         "frames": "saved",
     }
