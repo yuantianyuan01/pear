@@ -2,9 +2,10 @@
 # Evaluates a model on galaxea_dojo's tasks of one robot (ROBOT=franka, the default: Manipulate's six kinds,
 # Appliance-TableLamp, Connector-RJ45 (insert and extract), Connector-IO and Connector-PowerPlug (each plug),
 # Assembly-NIST-Single (assemble and disassemble) from their first reset point, plus galaxea_dojo's staged starts of
-# those without successes from it and of four other Appliance-* (pre_reclose only: galaxea_dojo's own scripted teacher
-# gives up on nearly all of their full 180 s tasks, and their 70 s pre_serve starts, like Appliance-Toaster's 140 s task
-# and 50 s pre_serve start, outlast the run's response tokens), 1,182 episodes, every one with the wrist camera;
+# those without successes from it, of Appliance-Toaster (pre_serve only: its 140 s task outlasts the run's response
+# tokens) and of four other Appliance-* (pre_reclose only: galaxea_dojo's own scripted teacher gives up on nearly all of
+# their full 180 s tasks, and their 70 s pre_serve starts wait for a larger response budget), 1,206 episodes, every one
+# with the wrist camera;
 # ROBOT=arx: 40 of the 41 Robodojo-*, 2,000 episodes, out of the default pool: galaxea_dojo's RoboDojo physics flings
 # objects off the table under its own scripted teacher too, and its upstream removed the Robodojo-* after 5a5e438, the
 # last checkout to run them) without training

@@ -56,6 +56,18 @@
     },
     {
       "task": [
+        "Appliance-Toaster-v0"
+      ],
+      "reset_point": [
+        "pre_serve"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-23"
+    },
+    {
+      "task": [
         "Appliance-AirFryer-v0",
         "Appliance-Microwave-v0",
         "Appliance-Oven-v0",

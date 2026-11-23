@@ -259,8 +259,9 @@ What went wrong before, filed under the entry that would have caught it.
   window. Tasks with no success from their first reset point got starts from the suite's staged reset points, with the
   same check and shorter limits. The response tokens bound an episode too: the model thought about 16,000 characters a
   turn, so a 160k-token budget ended a galaxea_dojo episode after 12 to 39 turns, 15 to 25 simulated seconds; every
-  Toaster episode from its first reset point (140 s) and every appliance episode from pre_serve (50-70 s) ran out of
-  tokens by 36 simulated seconds, and the pool dropped those starts.
+  Toaster episode from its first reset point (140 s) ran out of tokens by 36 simulated seconds, and the pool dropped
+  that start. A time limit is only a ceiling: the pool dropped the appliances' pre_serve starts (50-70 s) on the same
+  grounds after 16 episodes, and Toaster's then finished in 9 and 20 turns and went back in.
 - **Physics.** LIBERO's physics loaded two OpenBLAS copies whose kernels depended on the host, so replays diverged
   across machines until the processes pinned `OPENBLAS_CORETYPE`. galaxea_dojo's physics differs between two runs on
   one machine, so its replays cannot be checked exactly.
