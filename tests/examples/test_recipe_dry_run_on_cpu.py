@@ -31,6 +31,7 @@ EPISODE_FILE_KEYS = ("data.train_files", "data.val_files")
 LAUNCH_VARIABLES = ("PEAR_LOG_DIR",)
 FAMILY_VARIABLES = {
     "pear.envs.libero.env.LiberoEnv": ("LIBERO_MESA_DIR", "LIBERO_PYTHON", "LIBERO_CONFIG_PATH"),
+    "pear.envs.libero.env.StatefulLiberoEnv": ("LIBERO_MESA_DIR", "LIBERO_PYTHON", "LIBERO_CONFIG_PATH"),
     "pear.envs.libero_plus.env.LiberoPlusEnv": (
         "LIBERO_MESA_DIR",
         "LIBERO_PYTHON",
@@ -57,6 +58,8 @@ TRAINING_SIZES = {
     "run_stage2.h100": (64, 32, 128),
     "run_stage3.gb300": (64, 32, 128),
     "run_stage3.h100": (64, 32, 128),
+    "run_mix.gb300": (128, 64, 256),
+    "run_mix.h100": (128, 64, 256),
 }
 EVALUATION_SIZES = {"gb300": (64, 64, 256), "h100": (64, 64, 256)}
 STAGE_1 = "examples/models/qwen3_8_27b_pear/train/run_stage1.sh"
