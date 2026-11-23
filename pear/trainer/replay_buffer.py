@@ -10,8 +10,10 @@ from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 class PearReplayBuffer(ReplayBufferAsync):
     """verl's asynchronous replay buffer under caps on the sessions in flight, overall and by tool, which also reports
     the pass rates of the groups it judges and the groups ready when it takes a batch, and ends the run on a fault of
-    the rollout (``raise_run_fault``, as it samples and at every poll of its wait for a batch): a fault fails every
-    group it reaches, which the buffer would otherwise replace without end, or never fill a batch with."""
+    the rollout (``raise_run_fault``, at every read of the queue: each pass of its wait for a batch, a sample's first
+    included): a fault fails every group it reaches, which the buffer would otherwise replace without end (pass after
+    pass, never reaching a poll, when the fault fails them at once, as a dead replica does), or never fill a batch
+    with."""
 
     # the status of a restored prompt group that waits for room under the session cap, next to verl's own statuses
     QUEUED_STATUS = "queued"
@@ -43,7 +45,6 @@ class PearReplayBuffer(ReplayBufferAsync):
             raise ValueError("max_inflight_sessions_by_tool caps tools within max_inflight_sessions, which it requires")
 
     def sample(self, global_steps: int, partition_id: str, batch_size: int) -> tuple[KVBatchMeta, dict]:
-        self.raise_run_fault()
         batch, metrics = super().sample(global_steps, partition_id, batch_size)
         metrics.update(self._pass_rate_metrics(partition_id))
         # the training's: a validation takes every group it dispatched at once
@@ -60,12 +61,8 @@ class PearReplayBuffer(ReplayBufferAsync):
 
         return super()._select_prompt_uids(partition_id, sampleable_keys, batch_size)
 
-    def _wait_for_next_poll(self, partition_id: str, last_debug_time: float) -> float:
-        self.raise_run_fault()
-
-        return super()._wait_for_next_poll(partition_id, last_debug_time)
-
     def _sync_metadata_from_transfer_queue(self) -> None:
+        self.raise_run_fault()
         self.prompt_tool_selections.clear()
         super()._sync_metadata_from_transfer_queue()
 

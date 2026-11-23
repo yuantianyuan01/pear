@@ -542,6 +542,37 @@ def test_a_fault_the_rollout_reported_ends_the_next_sample_though_its_batch_is_r
         _clear_partition(partition_id)
 
 
+def test_a_fault_ends_the_wait_at_its_next_pass_though_every_pass_evicts_and_refills(tq_init, partition_id, tmp_path):
+    # a replica whose engine died fails every group sent to it at once, and the first failed session reports the fault:
+    # each pass of the wait evicts a failed group and refills it, never reaching a poll (up to a bound of refills here,
+    # past which a wait that missed the fault would end at its poll)
+    refills = []
+
+    def dead_replica_rollout(num_prompts: int, **kwargs) -> int:
+        if not refills:
+            ProgressTracker.report_fault(str(tmp_path), "a rollout server is dead")
+        refills.append(num_prompts)
+        if len(refills) < 20:
+            _produce(
+                partition_id, [PromptSpec(uid=_uid(), status="failure") for _ in range(num_prompts)]
+            ).join_and_check()
+        return num_prompts
+
+    _produce(partition_id, [PromptSpec(uid=_uid(), status="failure")]).join_and_check()
+    tracker = ProgressTracker.claim(str(tmp_path), 1, [])
+    try:
+        rb = _replay_buffer(
+            dead_replica_rollout, rollout_n=1, raise_run_fault=lambda: ProgressTracker.raise_on_fault(tracker)
+        )
+
+        with pytest.raises(RuntimeError, match="ends the run: a rollout server is dead"):
+            rb.sample(global_steps=1, partition_id=partition_id, batch_size=1)
+        assert refills == [1]  # the pass after the fault's report ended the wait
+    finally:
+        ray.kill(tracker)
+        _clear_partition(partition_id)
+
+
 def test_session_cap_by_tool_requires_the_session_cap():
     with pytest.raises(ValueError, match="max_inflight_sessions_by_tool caps tools within max_inflight_sessions"):
         _replay_buffer(lambda num_prompts, **kwargs: num_prompts, rollout_n=4, max_inflight_sessions_by_tool={"sim": 8})

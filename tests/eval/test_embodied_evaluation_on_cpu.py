@@ -352,3 +352,30 @@ def test_an_evaluation_that_ends_early_keeps_the_records_of_its_finished_episode
     assert all(record == episodes.records[record["uid"]] for record in records)
     # its absence marks the evaluation as unfinished
     assert not (tmp_path / f"eval_{STEP}_summary.json").exists()
+
+
+def test_a_fault_the_rollout_reported_ends_the_evaluation_at_its_wait_for_an_episode(tq_init, tmp_path):
+    # a replica whose engine died fails every episode sent to it, and its agent loops report the fault: the replay
+    # buffer the evaluation builds, on the tracker its runner claimed, raises it instead of waiting for the episodes
+    evaluation = QueueEvaluation(tmp_path, episode_n=1, replay_buffer=None)
+    evaluation.config = OmegaConf.merge(
+        evaluation.config,
+        {"actor_rollout_ref": {"rollout": {"n": 1}}, "trainer": {"v1": {"sampler": {"max_inflight_sessions": None}}}},
+    )
+    evaluation.replay_buffer = PearReplayBuffer(
+        **evaluation._replay_buffer_kwargs(
+            {
+                "trainer_mode": "colocate_async",
+                "trainer_config": {},
+                "max_off_policy_threshold": 5,
+                "max_off_policy_strategy": "drop",
+                "sampler_kwargs": {},
+                "poll_interval": POLL_INTERVAL_S,
+            }
+        )
+    )
+    ProgressTracker.report_fault(str(tmp_path), "a rollout server is dead")
+
+    with pytest.raises(RuntimeError, match="ends the run: a rollout server is dead"):
+        evaluation.fit(agent_loop_manager=None)
+    assert not (tmp_path / f"eval_{STEP}_summary.json").exists()

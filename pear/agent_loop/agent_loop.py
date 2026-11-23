@@ -11,6 +11,8 @@ import zipfile
 from typing import Any
 
 import numpy as np
+from ray.exceptions import ActorDiedError
+from vllm.v1.engine.exceptions import EngineDeadError
 
 from pear.agent_loop.episode import EndReason, Episode
 from pear.agent_loop.protocol import InvalidAction
@@ -47,6 +49,8 @@ class PearAgentLoop(ToolAgentLoop):
     FRAME_FORMAT, FRAME_SUFFIX, FRAME_OPTIONS = "JPEG", "jpg", {"quality": 90, "subsampling": 0}
     # the label of a frame in its observation, which names its camera (EnvironmentTool._observation)
     CAMERA_LABEL = re.compile(r"\[(.+)\]")
+    # the color codes around the server's title in the first line of a RayTaskError's message
+    RAY_COLOR = re.compile(r"\x1b\[\d+m")
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -335,9 +339,23 @@ class PearAgentLoop(ToolAgentLoop):
         # generated, 0 for injected); _resume_generating left room in it, so the turn gets at least one token. A turn
         # may use all of the episode's remaining budget: there is no cap per turn
         max_tokens = self.response_budget - len(agent_data.response_mask)
-        await super()._handle_generating_state(
-            agent_data, {**sampling_params, "max_tokens": max_tokens}, ignore_termination
-        )
+        try:
+            await super()._handle_generating_state(
+                agent_data, {**sampling_params, "max_tokens": max_tokens}, ignore_termination
+            )
+        except (EngineDeadError, ActorDiedError) as exc:
+            # a replica whose engine died (EngineDeadError, which its server's generate raises: a RayTaskError of it
+            # here) or whose server is gone (ActorDiedError) fails at once every session the load balancer goes on
+            # sending it, and so every group they reach: it ends the run, which the trainer stops at its next sample
+            # or wait for a batch (ProgressTracker.report_fault), and fails this episode. A RayTaskError's first line
+            # names the server (its title, pid, ip and actor id) and its last the server's error, its traceback in
+            # between; an ActorDiedError's lines name the actor and how it died
+            lines = [line.strip() for line in self.RAY_COLOR.sub("", str(exc)).splitlines()]
+            if isinstance(exc, EngineDeadError):
+                lines = [lines[0], lines[-1]]
+            fault = f"a rollout server is dead, which fails every session sent to it: {' '.join(lines)}"
+            ProgressTracker.report_fault(self.config.run_dir, fault)
+            raise
         # the turn's text, which the turn log writes and whose thinking's pixel coordinates the grounding metrics count
         text = await self.loop.run_in_executor(None, self.tokenizer.decode, agent_data.response_ids)
         self.turn_coords.append(turn_coords(text, self.tool_parser.THINK_END))

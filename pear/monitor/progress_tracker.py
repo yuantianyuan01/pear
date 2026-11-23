@@ -96,8 +96,9 @@ class ProgressTracker:
     @classmethod
     def report_fault(cls, run_dir: str, message: str) -> None:
         """Fire-and-forget report from an agent loop of a fault of the rollout that ends the run, not its trajectory
-        alone (a family's env breaking its contract, which every episode of the family would hit): the trainer raises it
-        at its next sample or wait for a batch (raise_on_fault). Never raises."""
+        alone (a family's env breaking its contract, which every episode of the family would hit; a dead rollout server,
+        which fails every session sent to it): the trainer raises it at its next sample or wait for a batch
+        (raise_on_fault). Never raises."""
         try:
             tracker = cls.lookup(run_dir)
             if tracker is None:
@@ -109,8 +110,8 @@ class ProgressTracker:
 
     @classmethod
     def raise_on_fault(cls, tracker: ray.actor.ActorHandle) -> None:
-        """Called by the trainer's replay buffer as it samples and as it waits for a batch: raises the first fault an
-        agent loop reported (report_fault), which ends the run."""
+        """Called by the trainer's replay buffer at every read of the queue, at each pass of its wait for a batch (a
+        sample's first included): raises the first fault an agent loop reported (report_fault), which ends the run."""
         fault = cls.call(tracker, "recorded_fault")
         if fault is not None:
             raise RuntimeError(f"the rollout reported a fault that ends the run: {fault}")
