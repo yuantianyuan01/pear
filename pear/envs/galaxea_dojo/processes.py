@@ -1,0 +1,162 @@
+from __future__ import annotations
+
+import os
+import pickle
+import shutil
+import socket
+import time
+from pathlib import Path
+
+from pear.envs.galaxea_dojo.env import GalaxeaDojoEnv
+from pear.envs.galaxea_dojo.mps import MPSDaemon
+from pear.sim.env import StatefulEnv
+from pear.sim.process import SimulatorProcess
+from pear.sim.schemas import ServerContext
+
+
+class GalaxeaDojoProcesses:
+    """A server's simulator processes (GalaxeaDojoEnv.setup_env), set up from its tool config and the GALAXEA_DOJO_*
+    variables of its machine: each runs galaxea_dojo's checkout in its Python, sharing the server's Warp kernel cache
+    (filled by its warm-up) and its GPUs' MPS daemons."""
+
+    MAX_CONCURRENT_START_N = 8  # the processes of a server that may be starting at once
+    PROCESSES_PER_MPS_DAEMON = 32  # a daemon's MPS server takes 48 client contexts, and a process opens one
+    WARP_CACHE_DIR_NAME = "warp"  # the server's Warp kernel cache (WARP_CACHE_PATH)
+    OMP_THREAD_N = 1  # a process's OpenMP threads
+    # the CPU code path of torch's MKL, the same on every machine: it picks one by the CPU otherwise, and the
+    # controller's arithmetic would differ in its last bits between machines (SimulatorProcess pins OpenBLAS's kernel);
+    # galaxea_dojo's assets read where the checkout links them (its NAS tree), never staged into the checkout's .tmp by
+    # a machine's processes at once
+    PINNED_VARIABLES = {"MKL_CBWR": "COMPATIBLE", "GALAXEA_DOJO_ASSET_STAGE": "nas"}
+    # the ovrtx the rtx renderer takes, first on the processes' path: the Python's own with its DLSS ray reconstruction
+    # library pinned to 310.1.0, in the checkout (scripts/galaxea_dojo_rtx_site.sh makes it); the library ovrtx ships
+    # fails at every frame on these machines' driver
+    RTX_SITE = ".runtime/ovrtx_dlss_rr"
+
+    def __init__(self, context: ServerContext, env_class: type[GalaxeaDojoEnv]) -> None:
+        self.context = context
+        self.env_class = env_class
+
+        self.root = Path(os.environ["GALAXEA_DOJO_ROOT"])  # galaxea_dojo's checkout, its assets linked
+        self.python = Path(os.environ["GALAXEA_DOJO_PYTHON"])  # the Python of its Isaac Lab, Newton and torch
+        self.processes_per_gpu = int(context.config["processes_per_gpu"])  # each hosting one episode
+        self.renderer = context.config["renderer"]  # one of the env class's RENDERERS
+        if self.renderer not in env_class.RENDERERS:
+            raise ValueError(f"renderer {self.renderer!r} in the tool config: one of {list(env_class.RENDERERS)}")
+        self.python_path = str(self.root)  # galaxea_dojo's checkout, after the rtx renderer's ovrtx
+        if self.renderer == "rtx":
+            site = self.root / self.RTX_SITE
+            if not (site / "ovrtx").is_dir():
+                raise FileNotFoundError(
+                    f"{site}/ovrtx, the rtx renderer's: make it with scripts/galaxea_dojo_rtx_site.sh"
+                )
+            self.python_path = f"{site}:{self.root}"
+        self.host = socket.gethostname().split(".")[0]
+        # the server's caches on the machine's own disk, named by its GPUs: a server started on them later clears what
+        # this one leaves
+        self.local_dir = (
+            Path(os.environ["GALAXEA_DOJO_LOCAL_DIR"]) / f"gpu{'-'.join(str(gpu) for gpu in context.gpu_ids)}"
+        )
+
+    def setup(self) -> tuple[list[SimulatorProcess], int]:
+        """Returns the server's processes with how many of them may start at once, their cache filled first."""
+        self.context.log(
+            f"processes on GPUs {self.context.gpu_ids} x {self.processes_per_gpu}, renderer {self.renderer}, "
+            f"{self.MAX_CONCURRENT_START_N} starting at once"
+        )
+
+        shutil.rmtree(self.local_dir, ignore_errors=True)  # an earlier server's on these GPUs: died with it
+        (self.local_dir / self.WARP_CACHE_DIR_NAME).mkdir(parents=True)
+        # where galaxea_dojo writes its run records: the checkout's outputs/, or the machine's directory it links to
+        (self.root / "outputs").resolve().mkdir(parents=True, exist_ok=True)
+        self._warm_up()
+
+        return self._processes(), self.MAX_CONCURRENT_START_N
+
+    def variables(self, gpu: int, mps_daemon: MPSDaemon | None) -> dict[str, str]:
+        """The variables of a process on GPU ``gpu`` (with the MPS daemon ``mps_daemon``, if any); raises ValueError
+        when the machine set one of PINNED_VARIABLES to another value."""
+        for name, value in self.PINNED_VARIABLES.items():
+            if name in os.environ and os.environ[name] != value:
+                raise ValueError(f"{name}={os.environ[name]} in the environment: the simulators run with {value}")
+
+        return {
+            **self.PINNED_VARIABLES,
+            **(mps_daemon.variables() if mps_daemon else os.environ),
+            # the GPU by its index in NVML's order, which Ray's GPU ids follow (Warp finds no device by a GPU's UUID); a
+            # daemon's MPS server exposes its one GPU as device 0
+            "CUDA_VISIBLE_DEVICES": "0" if mps_daemon else str(gpu),
+            "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+            "WARP_CACHE_PATH": str(self.local_dir / self.WARP_CACHE_DIR_NAME),
+            # the Python's environment first: its tools (ninja among them) as its own
+            "PATH": f"{self.python.parent}:{os.environ['PATH']}",
+            "PYTHONPATH": self.python_path,
+            "GALAXEA_DOJO_RENDERER": self.renderer,  # the env's renderer option (GalaxeaDojoEnv.RENDERERS)
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "OMP_NUM_THREADS": str(self.OMP_THREAD_N),
+            # galaxea_dojo records its checkout's git status at every build: without the index's lock, which the
+            # processes of a machine would contend for and one killed in its build would leave behind
+            "GIT_OPTIONAL_LOCKS": "0",
+        }
+
+    def _warm_up(self) -> None:
+        """Fills the server's Warp kernel cache in processes of its own on the server's first GPU: each builds one of
+        the env class's warm-up episodes (WARM_UP_EPISODES) and takes one action that changes nothing, whose control
+        step and frames compile the kernels the build does not; raises RuntimeError if one failed."""
+        hold = {part: dict.fromkeys(quantities, 0.0) for part, quantities in self.env_class.SCHEMA.items()}
+        start_time = time.monotonic()
+        for number, env_args in enumerate(self.env_class.WARM_UP_EPISODES):
+            process = SimulatorProcess(
+                f"{self.host}-warm-up{number}",
+                self.env_class,
+                str(self.python),
+                [],
+                self.variables(self.context.gpu_ids[0], None),
+                self.root,
+                self.context.log_dir,
+            )
+            requests = [
+                {"op": StatefulEnv.WARM_UP_OP, "env_args": env_args},
+                {"op": StatefulEnv.STEP_OP, "action": hold},
+            ]
+
+            process.start()
+            try:
+                error = None if process.wait_ready(None) else "it ended in its start"
+                for request in requests:
+                    if error is None:
+                        error = pickle.loads(process.call(request, None)).get("error")
+            except (EOFError, OSError):  # it ended in a request
+                error = f"it ended in a request ({process.poll()})"
+            finally:
+                process.close()
+                process.wait_or_kill(None)  # it closes the episode and exits
+            if error is not None:
+                raise RuntimeError(f"the warm-up of {env_args} failed: {error}; see {process.log_path}")
+        self.context.log(f"warmed up Warp's kernel cache in {time.monotonic() - start_time:.0f}s")
+
+    def _processes(self) -> list[SimulatorProcess]:
+        """The server's processes, its GPUs' MPS daemons started for them."""
+        processes = []
+        for gpu in self.context.gpu_ids:
+            for number in range(self.processes_per_gpu):
+                # without MPS the GPU time-slices among the processes' contexts and every control step waits its turn
+                if number % self.PROCESSES_PER_MPS_DAEMON == 0:
+                    label = f"{self.host}-g{gpu}-{number // self.PROCESSES_PER_MPS_DAEMON}"
+                    mps_daemon = MPSDaemon(
+                        self.local_dir / "mps" / label, self.context.log_dir / f"mps-{label}.log", gpu
+                    )
+                    mps_daemon.start()
+                processes.append(
+                    SimulatorProcess(
+                        f"{self.host}-g{gpu}-p{number}",
+                        self.env_class,
+                        str(self.python),
+                        [],
+                        self.variables(gpu, mps_daemon),
+                        self.root,
+                        self.context.log_dir,
+                    )
+                )
+
+        return processes

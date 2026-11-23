@@ -80,6 +80,20 @@ class ProgressTracker:
             logger.warning("progress report failed: %s", exc)
 
     @classmethod
+    def report_invalid_start(cls, run_dir: str, uid: str) -> None:
+        """Fire-and-forget report from an agent loop of a training trajectory whose start its env refused (InvalidStart),
+        the prompt group ``uid``'s, which the replay buffer drops: the step's rollout/invalid_starts counts the group
+        once, however many of its sessions report it; never raises."""
+        try:
+            tracker = cls.lookup(run_dir)
+            if tracker is None:
+                logger.warning("invalid start report lost: the launch in %s has no progress tracker", run_dir)
+                return
+            tracker.report_invalid_start_of.remote(uid)
+        except Exception as exc:  # a count must never fail a trajectory
+            logger.warning("invalid start report failed: %s", exc)
+
+    @classmethod
     def report_fault(cls, run_dir: str, message: str) -> None:
         """Fire-and-forget report from an agent loop of a fault of the rollout that ends the run, not its trajectory
         alone (a family's env breaking its contract, which every episode of the family would hit): the trainer raises it
@@ -126,6 +140,9 @@ class ProgressTracker:
 
     def restore(self, prior_outcomes: dict[str, list[bool]]) -> None:
         self.windows.restore(prior_outcomes)
+
+    def report_invalid_start_of(self, uid: str) -> None:
+        self.windows.add_invalid_start(uid)
 
     def record_fault(self, message: str) -> None:
         if self.fault is None:  # the first: the others are of the same broken contract, or of its consequences

@@ -17,6 +17,7 @@ from verl.experimental.agent_loop.tool_agent_loop import AgentState, ToolAgentLo
 ENVS = REPO / "pear" / "envs"
 FAMILIES = sorted(path.parents[1].name for path in ENVS.glob("*/configs/tool_config.yaml"))
 RENDERINGS = Path(__file__).with_name("prompt_renderings")  # the stored first prompts, <name>.txt
+TIME_LIMIT_S = 30.0  # the first answer's time limit, for a family whose facts name it
 # set: a test writes its stored rendering instead of comparing with it, for a prompt change that is meant
 UPDATE_VARIABLE = "PEAR_UPDATE_PROMPT_RENDERINGS"
 INSTRUCTION = "put the black bowl on the plate"  # the task of the simulator's first answer
@@ -30,13 +31,29 @@ ENV_ARGS = {
     "perturbation": "lan",
     "task_name": "stack_bowls",
     "task": "BananaInBowlTask",
+    "reset_point": "initial",
 }
 # the one family whose facts depend on the first answer: an episode under a perturbed camera gets other words
 PERTURBED_CAMERA_FAMILY = "libero_plus"
-# a rendering's name, its family and whether its episode's camera is the one the family's facts describe
+
+
+def env_classes(family: str) -> list[str]:
+    """The env classes of a family's shipped tool config, its environment variables unresolved."""
+    tool_config = OmegaConf.load(ENVS / family / "configs" / "tool_config.yaml")
+
+    return [tool["config"]["env_class"] for tool in OmegaConf.to_container(tool_config, resolve=False)["tools"]]
+
+
+# a rendering's name, its env class and whether its episode's camera is the one the family's facts describe: a
+# family's own name, or the family's and the env class's of a tool config of several
 CASES = [
-    *((family, family, True) for family in FAMILIES),
-    (f"{PERTURBED_CAMERA_FAMILY}_perturbed_camera", PERTURBED_CAMERA_FAMILY, False),
+    *(
+        (family if len(classes) == 1 else f"{family}_{env_class.rpartition('.')[2]}", env_class, True)
+        for family in FAMILIES
+        for classes in [env_classes(family)]
+        for env_class in classes
+    ),
+    (f"{PERTURBED_CAMERA_FAMILY}_perturbed_camera", *env_classes(PERTURBED_CAMERA_FAMILY), False),
 ]
 
 
@@ -60,6 +77,9 @@ class FirstObservationClient:
             "executed": 0,
             "outcome": None,
             "standard_camera": self.standard_camera,
+            # a family whose episodes differ in their cameras and time limits: the episode's (BaseEnv.cameras)
+            "cameras": list(self.env_class.CAMERAS),
+            "time_limit": TIME_LIMIT_S,
             # what the family's call log records besides the protocol's keys
             **dict.fromkeys(self.env_class.LOG_KEYS),
             # what an open's result carries of its simulator process (pear.sim.env.simulator_facts)
@@ -75,11 +95,8 @@ class FirstPrompt:
     """A family's first prompt as PearAgentLoop builds it: its tool on a client that gives the fixed first observation,
     and what the loop then hands verl's prompt builder."""
 
-    def __init__(self, family: str, standard_camera: bool, tmp_path: Path, monkeypatch) -> None:
-        # the family's env class, by its shipped tool config, whose environment variables stay unresolved
-        tool_config = OmegaConf.load(ENVS / family / "configs" / "tool_config.yaml")
-        [tool] = OmegaConf.to_container(tool_config, resolve=False)["tools"]
-        env_class_path = tool["config"]["env_class"]
+    def __init__(self, env_class_path: str, standard_camera: bool, tmp_path: Path, monkeypatch) -> None:
+        # the env class of a tool of a family's shipped tool config
         client_class_path = f"{FirstObservationClient.__module__}.{FirstObservationClient.__qualname__}"
         monkeypatch.setattr(pkgutil.resolve_name(env_class_path), "CLIENT_CLASS_PATH", client_class_path)
         monkeypatch.setattr(FirstObservationClient, "standard_camera", standard_camera)
@@ -127,11 +144,11 @@ class FirstPrompt:
         return "\n".join(lines) + "\n"
 
 
-@pytest.mark.parametrize(("name", "family", "standard_camera"), CASES, ids=[name for name, _, _ in CASES])
-def test_a_family_s_first_prompt_is_its_stored_rendering(name, family, standard_camera, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("name", "env_class", "standard_camera"), CASES, ids=[name for name, _, _ in CASES])
+def test_a_family_s_first_prompt_is_its_stored_rendering(name, env_class, standard_camera, tmp_path, monkeypatch):
     stored_rendering = RENDERINGS / f"{name}.txt"
 
-    prompt = FirstPrompt(family, standard_camera, tmp_path, monkeypatch)
+    prompt = FirstPrompt(env_class, standard_camera, tmp_path, monkeypatch)
 
     # the system prompt carries the whole protocol: no tool schema goes to the model with it
     assert prompt.tool_schemas == []

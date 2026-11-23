@@ -126,7 +126,8 @@ class EnvironmentTool(BaseTool):
         text = JsonBlockProtocol.turn_text(result["state"], self.REMINDER)
         blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
 
-        for name, image in zip(self.env_class.CAMERAS, result["images"]):
+        # (a frame without its camera's name, or a name without its frame, is an env's error)
+        for name, image in zip(self.env_class.cameras(result), result["images"], strict=True):
             blocks.append({"type": "text", "text": f"[{name}]"})
             blocks.append({"type": "image", "image": image})
 

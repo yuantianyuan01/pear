@@ -389,6 +389,9 @@ class PearTrainerMixin(SessionCapMixin):
             metrics[f"rollout/end_reason/{reason}"] = count
         # the episodes whose frames file the storage refused (FRAMES_WRITE_FAILED in the log): 0 while it keeps them
         metrics["rollout/frames_write_failures"] = stats["frames_write_failures"]
+        # the groups whose start their env refused (INVALID_START in the log), which the replay buffer dropped for
+        # others (among training/rollout_failure/evicted_samples): 0 while every start is played
+        metrics["rollout/invalid_starts"] = stats["invalid_starts"]
         # the grounding in the turns' thinking and the actions' movement (rollout/grounding/*, rollout/move/*), over
         # every env class and each of the tool config's (by_env/<class>/, with its counts), each ratio left out when
         # the window has no turn or action it reads; an episode's turns and actions count whole in the step where it

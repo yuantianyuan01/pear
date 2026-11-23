@@ -40,6 +40,8 @@ FAMILY_VARIABLES = {
     "pear.envs.libero_pro.env.LiberoProEnv": ("LIBERO_MESA_DIR", "LIBERO_PYTHON", "LIBERO_CONFIG_PATH"),
     "pear.envs.robodojo.env.RoboDojoEnv": (),
     "pear.envs.robolab.env.RoboLabEnv": (),
+    "pear.envs.galaxea_dojo.env.GalaxeaDojoFrankaEnv": (),
+    "pear.envs.galaxea_dojo.env.GalaxeaDojoArxEnv": (),
 }
 # a replica's decoding slots, the agent loop's processes and the sessions kept generating. The five evaluations have
 # the same machines.

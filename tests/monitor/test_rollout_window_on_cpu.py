@@ -95,6 +95,25 @@ def test_a_window_counts_its_episodes_whose_frames_file_the_storage_refused():
     assert [window["frames_write_failures"] for window in windows()] == [0, 0, 0]
 
 
+def test_a_group_whose_start_its_env_refused_counts_once_in_the_window_of_its_first_report():
+    # every session of the group reports it (PearAgentLoop.run's INVALID_START), one in the window after the others
+    rollout = RolloutWindows(ROLLOUT_N, ENV_CLASSES)
+    rollout.add_invalid_start("kong")
+    rollout.add_invalid_start("kong")
+    rollout.add(ended("won", True))
+    first = rollout.stats()
+    rollout.close()
+    rollout.add_invalid_start("kong")
+    rollout.add_invalid_start("tic-tac-toe")
+    second = rollout.stats()
+    rollout.close()
+
+    assert (first["invalid_starts"], second["invalid_starts"], rollout.stats()["invalid_starts"]) == (1, 1, 0)
+    # no episode of a window: the group never ends one
+    assert (first["finished"], second["finished"], second["judged"]) == (1, 0, 0)
+    assert [window["invalid_starts"] for window in windows()] == [0, 0, 0]
+
+
 def test_a_window_without_an_episode_or_a_complete_group():
     empty = window_stats(EPISODES[:4], 4, ROLLOUT_N, {}, ENV_CLASSES)
     restored_only = window_stats(EPISODES[:4], 3, ROLLOUT_N, {}, ENV_CLASSES)
@@ -206,6 +225,7 @@ def by_definition(records: list[dict], window_start: int, rollout_n: int, prior_
         "avg_at_n": sum(sum(group) / rollout_n for group in judged) / len(judged) if judged else None,
         "end_reason": dict(collections.Counter(record["end_reason"] for record in window)),
         "frames_write_failures": sum(1 for record in window if record["frames"] == "failed"),
+        "invalid_starts": 0,  # the records' groups: each played its start (add_invalid_start has the refused ones)
         "tasks": tasks,
         # of episodes without a turn: the counts of the run's env class alone
         "behavior": {"rollout/grounding/by_env/LiberoEnv/turns": 0, "rollout/move/by_env/LiberoEnv/actions": 0},

@@ -1,0 +1,70 @@
+{
+  "env_class": "pear.envs.galaxea_dojo.env.GalaxeaDojoArxEnv",
+  "data_source": "task",
+  "env": [
+    {
+      "task": [
+        "Robodojo-ClassifyObjectsByLanguage-v0",
+        "Robodojo-DepositCoin-v0",
+        "Robodojo-FastenScrews-v0",
+        "Robodojo-FillEggHolder-v0",
+        "Robodojo-FillPenHolder-v0",
+        "Robodojo-GeneralPickup-v0",
+        "Robodojo-HangMugs-v0",
+        "Robodojo-HangMugsRandom-v0",
+        "Robodojo-InsertKey-v0",
+        "Robodojo-InsertTubes-v0",
+        "Robodojo-MakeToast-v0",
+        "Robodojo-MakeToastRandom-v0",
+        "Robodojo-OrganizeTable-v0",
+        "Robodojo-PackObjectsIntoBox-v0",
+        "Robodojo-PackObjectsIntoBoxRandom-v0",
+        "Robodojo-PlayStackingToy-v0",
+        "Robodojo-PlayTicTacToe-v0",
+        "Robodojo-PlugInCharger-v0",
+        "Robodojo-PourBallsIntoVase-v0",
+        "Robodojo-PushT-v0",
+        "Robodojo-PushTRandom-v0",
+        "Robodojo-PutBottlesIntoDustbin-v0",
+        "Robodojo-SolveEquation-v0",
+        "Robodojo-SortNestingDollsBySize-v0",
+        "Robodojo-SortNestingDollsBySizeRandom-v0",
+        "Robodojo-StackBlocks-v0",
+        "Robodojo-StackBlocksByLanguage-v0",
+        "Robodojo-StackBlocksRandom-v0",
+        "Robodojo-StackBowls-v0",
+        "Robodojo-StackBowlsRandom-v0",
+        "Robodojo-StoreLaptopAndHeadphones-v0",
+        "Robodojo-StoreLaptopAndHeadphonesRandom-v0",
+        "Robodojo-StoreToolsInToolbox-v0",
+        "Robodojo-SweepBlocks-v0",
+        "Robodojo-SweepBlocksRandom-v0"
+      ],
+      "reset_point": [
+        "eval_layout"
+      ],
+      "seed": "0-49"
+    },
+    {
+      "task": [
+        "Robodojo-AlignBlocks-v0",
+        "Robodojo-ArrangeLargestNumber-v0",
+        "Robodojo-ArrangeLargestNumberRandom-v0",
+        "Robodojo-BuildTower-v0"
+      ],
+      "reset_point": [
+        "init"
+      ],
+      "seed": "0-49"
+    },
+    {
+      "task": [
+        "Robodojo-ClassifyObjects-v0"
+      ],
+      "reset_point": [
+        "object_0"
+      ],
+      "seed": "0-49"
+    }
+  ]
+}

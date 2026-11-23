@@ -10,7 +10,7 @@ from pear.agent_loop.agent_loop import PearAgentLoop
 from pear.agent_loop.episode import EndReason, Episode
 from pear.envs.libero.env import LiberoEnv
 from pear.monitor.progress_tracker import ProgressTracker
-from pear.sim.env import EpisodeLost
+from pear.sim.env import EpisodeLost, InvalidStart
 from verl.experimental.agent_loop.tool_agent_loop import ToolAgentLoop
 
 ENV_CLASS = "tests.StackingEnv"  # the env class of the trajectory's tool, which its row selects
@@ -64,15 +64,19 @@ class RestartHarness:
         monkeypatch.setattr(
             ProgressTracker, "report_trajectory", staticmethod(lambda run_dir, record: self.records.append(record))
         )
+        self.invalid_starts = []  # the groups the loop reported as refused by their env
+        monkeypatch.setattr(
+            ProgressTracker, "report_invalid_start", staticmethod(lambda run_dir, uid: self.invalid_starts.append(uid))
+        )
         self.loop = object.__new__(PearAgentLoop)
         self.loop.config = CONFIG
         self.loop.response_length = RESPONSE_LENGTH
         self.loop.tools = {ENV_CLASS: RecordingTool()}
 
-    def run(self):
+    def run(self, validation: bool = False):
         extra_info = {"tool_selection": [ENV_CLASS], "env": json.dumps({"task": "stack_bowls"})}
 
-        return asyncio.run(self.loop.run({}, extra_info=extra_info, **ROW))
+        return asyncio.run(self.loop.run({}, extra_info=extra_info, **{**ROW, "validation": validation}))
 
     def played_new_episodes(self, runs: int) -> bool:
         """Whether its ``runs`` runs each played a new episode of the row's env args, closed right after it."""
@@ -117,3 +121,16 @@ def test_a_trajectory_fails_on_its_last_lost_run_or_any_other_error_its_episodes
         harness.run()
 
     assert harness.played_new_episodes(runs=len(failures))
+
+
+@pytest.mark.parametrize("validation", [False, True])
+def test_a_start_its_env_refuses_fails_the_trajectory_at_once_its_group_counted_in_training(monkeypatch, validation):
+    # every run of the row's env args would be refused: no new episode, and the group is dropped (its uid reported)
+    harness = RestartHarness(monkeypatch, InvalidStart("the task invalidated its world (reset_invalid)"), None)
+
+    with pytest.raises(InvalidStart, match="reset_invalid"):
+        harness.run(validation=validation)
+
+    assert harness.played_new_episodes(runs=1)
+    assert harness.invalid_starts == ([] if validation else [ROW["uid"]])  # the tracker counts the training's alone
+    assert harness.records == []  # no episode ended

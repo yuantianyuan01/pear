@@ -10,6 +10,7 @@ import pytest
 import ray
 
 from pear.sim.client import StatelessClient
+from pear.sim.env import InvalidStart
 from pear.sim.server import Server, ServerPool
 from repository import REPO
 from sim_servers import INSPECTED_POOL, StartedPool
@@ -21,15 +22,15 @@ pytestmark = [
 SLOT_N = 2  # the units of sim the tests' Ray clusters offer, a server each
 HUNG_ROLLOUT_TIMEOUT_S = 5.0  # the servers' call timeout where a test hangs a call: far past a reply's milliseconds
 # The servers' env class: its rollout returns the process's pid, its process context's arguments, the history and
-# the action; an action can ask it to raise, to exit or to hang, every time or only in the first process that meets the
-# marker file it names; its servers take their call timeout from the tool config, if it gives one
+# the action; an action can ask it to raise, to refuse its start, to exit or to hang, every time or only in the first
+# process that meets the marker file it names; its servers take their call timeout from the tool config, if it gives one
 ENV = r"""
 import os, sys, time
 from contextlib import contextmanager
 from pathlib import Path
 
 import pear
-from pear.sim.env import StatelessEnv
+from pear.sim.env import InvalidStart, StatelessEnv
 from pear.sim.process import SimulatorProcess
 from pear.sim.server import ServerPool
 
@@ -71,6 +72,8 @@ class EchoEnv(StatelessEnv):
                 Path(action["once"]).touch()
             if what == "raise":
                 raise ValueError("the env raised")
+            if what == "refuse":
+                raise InvalidStart("the layout never settled")
             if what == "exit":
                 os._exit(3)
             time.sleep(3600)
@@ -205,6 +208,21 @@ def test_an_exception_of_the_env_fails_its_call_and_keeps_the_process(servers):
 
     assert "ValueError: the env raised" in str(error)
     assert following["pid"] == opened["pid"] and following["history"] == []
+
+
+def test_a_start_the_env_refuses_fails_its_call_with_its_message_and_keeps_the_process(servers):
+    servers.start()
+    client = servers.client
+
+    async def play():
+        opened = await client.open("e", {"task": 1})
+        with pytest.raises(InvalidStart, match="^the layout never settled$") as caught:
+            await client.step("e", {"do": "refuse"})
+        return opened, caught.value, await client.step("e", "next")
+
+    opened, _, following = asyncio.run(play())
+
+    assert following["pid"] == opened["pid"]
 
 
 def test_a_process_that_fails_every_time_fails_the_call_and_the_next_call_gets_a_fresh_one(servers):

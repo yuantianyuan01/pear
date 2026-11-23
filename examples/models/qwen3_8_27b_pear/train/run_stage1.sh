@@ -22,8 +22,9 @@ MODEL=${MODEL:-$WORK_DIR/models/Qwen3.8-27B}
 VERL_ENV=${VERL_ENV:-$WORK_DIR/envs/verl}
 # the head's own disk: the LOCAL_DIR scripts/start_ray_node.sh got there, with the caches of what is compiled
 LOCAL_DIR=${LOCAL_DIR:-/var/tmp/${USER:-$(id -un)}/pear}
-# TOOL_CONFIG, EPISODES and VAL_EPISODES name one env class: set the three together, or the launch refuses the mix
-# (even without a validation). By default LiberoEnv's; StatefulLiberoEnv's, of pear/envs/libero/configs:
+# the episode files of EPISODES and VAL_EPISODES are of env classes the tools of TOOL_CONFIG play, or the launch
+# refuses them (even without a validation): change them together. By default LiberoEnv's; StatefulLiberoEnv's, of
+# pear/envs/libero/configs:
 # TOOL_CONFIG=tool_config_stateful.yaml, EPISODES=libero_gso_train_stateful.json (trials 0-44) or
 # libero_gso_all_stateful.json, VAL_EPISODES=libero_gso_heldout_stateful.json (trials 45-49)
 TOOL_CONFIG=${TOOL_CONFIG:-$ROOT/pear/envs/libero/configs/tool_config.yaml}

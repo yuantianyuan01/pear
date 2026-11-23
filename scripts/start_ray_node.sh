@@ -9,6 +9,7 @@
 #   bash scripts/start_ray_node.sh colocated                 # one machine as both: every GPU (GPU=b200_colocated)
 #   bash scripts/start_ray_node.sh robodojo <head ip>:6379   # a RoboDojo simulator machine
 #   bash scripts/start_ray_node.sh robolab <head ip>:6379    # a RoboLab simulator machine
+#   bash scripts/start_ray_node.sh galaxea_dojo <head ip>:6379    # a galaxea_dojo simulator machine
 # Start it from a clean shell: a Conda base's compiler variables and library paths would reach the simulators. On a
 # shared network turn on Ray's token authentication, on every machine and for the recipe:
 #   export RAY_AUTH_MODE=token RAY_AUTH_TOKEN_PATH=<a file only you can read>
@@ -16,7 +17,7 @@ set -euo pipefail
 
 # resolved: the container of a RoboDojo machine mounts the repository at its resolved path
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
-ROLE=${1:?trainer | rollout | trainer_rollout | colocated | robodojo | robolab}
+ROLE=${1:?trainer | rollout | trainer_rollout | colocated | robodojo | robolab | galaxea_dojo}
 HEAD_ADDRESS=${2:-} # none: this machine is the head
 cd "$ROOT"
 
@@ -144,6 +145,29 @@ configure_robolab_machine() {
   offer_simulator_resources
 }
 
+# A galaxea_dojo simulator machine, without a container: its processes run galaxea_dojo's checkout
+# (GALAXEA_DOJO_ROOT, its assets linked) in the Python of its Isaac Lab and Newton (GALAXEA_DOJO_PYTHON), the machine's
+# Ray is the training's.
+configure_galaxea_dojo_machine() {
+  local path
+  : "${HEAD_ADDRESS:?the address of the head}"
+  GALAXEA_DOJO_ROOT=$(readlink -f "${GALAXEA_DOJO_ROOT:?the galaxea_dojo checkout, its assets linked}")
+  export GALAXEA_DOJO_ROOT
+  export GALAXEA_DOJO_PYTHON=${GALAXEA_DOJO_PYTHON:?the Python of the galaxea_dojo environment}
+  export GALAXEA_DOJO_LOCAL_DIR=${GALAXEA_DOJO_LOCAL_DIR:-$LOCAL_DIR/galaxea_dojo_sim}
+  for path in "$GALAXEA_DOJO_PYTHON" "$GALAXEA_DOJO_ROOT/galaxea_dojo/registry.py"; do
+    if [ ! -e "$path" ]; then
+      echo "$path is missing"
+      exit 1
+    fi
+  done
+  mkdir -p "$GALAXEA_DOJO_LOCAL_DIR"
+  RAY_PYTHONPATH=$RAY_PYTHONPATH:$ROOT
+  # only galaxea_dojo's servers ask for it (GalaxeaDojoEnv.SERVER_RESOURCES)
+  RESOURCES="{\"galaxea_dojo\": $GPU_N}"
+  offer_simulator_resources
+}
+
 # What a simulator machine offers: no CPU slots, so that the training's processes go to the training's own machines,
 # and the object store of a simulator machine.
 offer_simulator_resources() {
@@ -170,8 +194,12 @@ case "$ROLE" in
     configure_robolab_machine
     configure_simulator_processes
     ;;
+  galaxea_dojo)
+    configure_galaxea_dojo_machine
+    configure_simulator_processes
+    ;;
   *)
-    echo "unknown role $ROLE (trainer | rollout | trainer_rollout | colocated | robodojo | robolab)"
+    echo "unknown role $ROLE (trainer | rollout | trainer_rollout | colocated | robodojo | robolab | galaxea_dojo)"
     exit 1
     ;;
 esac

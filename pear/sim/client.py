@@ -7,7 +7,7 @@ from typing import Any
 import ray
 from ray.exceptions import ActorDiedError, ActorUnavailableError, RayActorError
 
-from pear.sim.env import BaseEnv, EpisodeLost, StatefulEnv, StatelessEnv
+from pear.sim.env import BaseEnv, EpisodeLost, InvalidStart, StatefulEnv, StatelessEnv
 from pear.sim.schemas import EnvResult
 from pear.sim.server import ServerPool
 
@@ -35,6 +35,8 @@ class BaseClient(ABC):
     @staticmethod
     def _result(reply: bytes) -> EnvResult:
         result = pickle.loads(reply)  # as the process pickled it: the server passes it on unread
+        if "invalid_start" in result:  # the env refused the episode's start: its process goes on
+            raise InvalidStart(result["invalid_start"])
         if "error" in result:
             raise RuntimeError(result["error"])  # the env's code raised: its trajectory fails, its process goes on
 

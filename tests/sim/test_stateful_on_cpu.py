@@ -16,7 +16,7 @@ import ray
 from ray.exceptions import ActorDiedError, ActorUnavailableError
 
 from pear.sim.client import StatefulClient
-from pear.sim.env import EpisodeLost
+from pear.sim.env import EpisodeLost, InvalidStart
 from pear.sim.server import Server
 from repository import REPO
 from sim_servers import INSPECTED_POOL, WAIT_S, StartedPool
@@ -35,7 +35,7 @@ HUNG_STEP_TIMEOUT_S = 1.0  # the servers' step timeout where a test hangs a step
 # processes the settings file next to the marks names (how many, how many start at once, each one's start in seconds,
 # the env args of a warm-up, if any, the server's own start timeout and its steps' timeout, if any) and writes its GPUs
 # next to them, under its pid; a start that finds the file "hang" next to the marks hangs; env args or an action can
-# crash its process, hang it, lose its scene or fail the env's code
+# crash its process, hang it, lose its scene, refuse its start or fail the env's code
 ENV = r"""
 import json, os, sys, time
 from contextlib import contextmanager
@@ -43,7 +43,7 @@ from pathlib import Path
 
 import numpy as np
 
-from pear.sim.env import EpisodeLost, StatefulEnv
+from pear.sim.env import EpisodeLost, InvalidStart, StatefulEnv
 from pear.sim.process import SimulatorProcess
 from pear.sim.server import ServerPool
 
@@ -109,6 +109,8 @@ class MarkedEnv(StatefulEnv):
             time.sleep(3600)
         if request.get("lost"):
             raise EpisodeLost("the scene never settled")
+        if request.get("invalid"):
+            raise InvalidStart("the opponent's move failed")
         if request.get("fail"):
             raise ValueError("the env raised")
 
@@ -281,6 +283,21 @@ def test_an_env_that_cannot_go_on_ends_the_episode_as_a_lost_process(servers):
     assert asyncio.run(servers.client.open("e2", {"task": 2}))["env_args"] == {"task": 2}
     # the episode closed, the process ended
     assert [mark[0] for mark in servers.marks()][2:5] == ["open", "close", "end"]
+
+
+@pytest.mark.parametrize("env_args, action", [({"invalid": True}, None), ({"task": 1}, {"invalid": True})])
+def test_a_start_the_env_refuses_fails_with_its_message_and_keeps_the_process(servers, env_args, action):
+    servers.start()
+
+    with pytest.raises(InvalidStart, match="^the opponent's move failed$"):  # the env's own, not a lost process's
+        opened = asyncio.run(servers.client.open("e1", env_args))
+        asyncio.run(servers.client.step("e1", action))
+    asyncio.run(servers.client.close("e1"))
+
+    servers.until(lambda: servers.ready_n() == 2)  # the process's next start, after the close
+    # the same process opened and closed the episode: it never crashed
+    assert [mark[0] for mark in servers.marks()][2:7] == ["open", "close", "end", "start", "ready"]
+    assert action is None or opened["env_args"] == env_args
 
 
 def test_the_close_of_an_episode_whose_open_failed_ends_its_process(servers):

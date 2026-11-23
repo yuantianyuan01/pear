@@ -14,8 +14,9 @@ class RolloutWindows:
     It holds only what the open window and the groups not judged yet need: of the open window's EPISODE_END records
     (PearAgentLoop.run) what its stats read, and their grounding and movement as sums (BehaviorWindow), by uid the
     successes of the episodes that the groups judged in no window yet ended before it, and the uids of the groups judged
-    (one per group the launch judged); the env classes of the run's tool config (``env_classes``), whose behavior
-    metrics every window has. A group is judged once, in the window where
+    (one per group the launch judged), and those of the groups whose start their env refused (one per such group,
+    add_invalid_start); the env classes of the run's tool config (``env_classes``), whose behavior metrics every window
+    has. A group is judged once, in the window where
     its ``rollout_n``-th episode ends, from its first ``rollout_n`` outcomes: a later episode of its uid counts as an
     episode alone. The sessions that a group restored from a checkpoint had stored (``restore``) come first, ended in
     an earlier launch, and count as no window's episodes."""
@@ -30,6 +31,10 @@ class RolloutWindows:
         # by uid, the successes of a group not judged yet, in the order its episodes ended before the open window
         self.pending: dict[str, list[bool]] = {}
         self.judged: set[str] = set()  # the uids of the groups judged in a closed window
+        # the uids of the groups whose start their env refused (InvalidStart), the launch's, and how many of them a
+        # session first reported in the open window: each such group counts once, in one window
+        self.invalid_start_uids: set[str] = set()
+        self.invalid_start_n = 0
 
     def restore(self, prior_outcomes: Mapping[str, Sequence[bool]]) -> None:
         """The successes of the sessions the groups restored from a checkpoint had stored, by uid (the trainer's
@@ -43,9 +48,17 @@ class RolloutWindows:
         self.behavior.add(record)  # first: one it refuses leaves the window as it was
         self.window.append({key: record[key] for key in self.RECORD_KEYS})
 
+    def add_invalid_start(self, uid: str) -> None:
+        """A session of the group ``uid`` failed because its env refused the group's start (InvalidStart): no
+        episode of the window, the group counts as an invalid start of the window where it is first reported."""
+        if uid not in self.invalid_start_uids:
+            self.invalid_start_uids.add(uid)
+            self.invalid_start_n += 1
+
     def stats(self) -> dict[str, Any]:
         """The open window's episodes, their successes, end reasons and per-task counts ``[episodes, successes]``, those
-        whose frames file the storage refused (PearAgentLoop._write_frames); and
+        whose frames file the storage refused (PearAgentLoop._write_frames), the groups first reported in it as
+        refused by their env (add_invalid_start); and
         the groups its episodes completed: those judged, those kept (mixed outcomes: what the DAPO filter keeps), those
         never or always solved and their mean pass rate (avg@n, None without a judged group); and its episodes'
         grounding and movement, as the metrics they are logged as (BehaviorWindow.metrics)."""
@@ -83,6 +96,7 @@ class RolloutWindows:
             "avg_at_n": sum(sum(group) / self.rollout_n for group in judged) / len(judged) if judged else None,
             "end_reason": dict(collections.Counter(record["end_reason"] for record in self.window)),
             "frames_write_failures": sum(1 for record in self.window if record["frames"] == "failed"),
+            "invalid_starts": self.invalid_start_n,
             "tasks": tasks,
             "behavior": self.behavior.metrics(),
         }
@@ -98,6 +112,7 @@ class RolloutWindows:
         self.pending = {uid: group for uid, group in self.pending.items() if uid not in self.judged}
         self.window = []
         self.behavior = BehaviorWindow(self.env_classes)
+        self.invalid_start_n = 0
 
 
 def window_stats(

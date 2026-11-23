@@ -81,7 +81,9 @@ class BaseEnv(ABC):
     SCHEMA: dict[str, tuple[str, ...]]  # the parts and the quantities an action sets
     # how an action ends, every outcome a result names but None (an action no controller ran): its controller's
     OUTCOMES: tuple[str, ...]
-    CAMERAS: tuple[str, ...]  # the frames' names, in the order of a result's images
+    # the frames' names, in the order of a result's images; a family whose episodes render different cameras names
+    # those of each result (cameras)
+    CAMERAS: tuple[str, ...]
     ENVIRONMENT_PROMPT: str  # the facts the protocol leaves out, in the family's words; empty: no ENVIRONMENT section
     LOG_KEYS: tuple[str, ...] = ()  # the keys of its results the call log records besides the protocol's
 
@@ -126,6 +128,11 @@ class BaseEnv(ABC):
         """Returns the family's facts for the episode of ``result``."""
         return cls.ENVIRONMENT_PROMPT
 
+    @classmethod
+    def cameras(cls, result: EnvResult) -> tuple[str, ...]:
+        """Returns the names of the frames of ``result``, in the order of its images (by default CAMERAS)."""
+        return cls.CAMERAS
+
 
 class StatelessEnv(BaseEnv):
     """The base of an env whose process keeps nothing of an episode between calls: each call rebuilds the episode from
@@ -157,6 +164,8 @@ class StatelessEnv(BaseEnv):
                 reply = env_by_args[args_key].rollout(request["history"], request["action"])
                 if request["action"] is None:  # an episode's open: with the facts of the process that simulates it
                     reply["simulator"] = simulator_facts()
+            except InvalidStart as exc:  # reported to the client: the trajectory fails with it, its group dropped
+                reply = {"invalid_start": str(exc)}
             except Exception:  # reported to the client: the trajectory fails with it
                 reply = {"error": traceback.format_exc()}
 
@@ -213,6 +222,8 @@ class StatefulEnv(BaseEnv):
                         reply = {**result, "simulator": simulator_facts()} if request["op"] == cls.OPEN_OP else {}
                 except EpisodeLost:  # the env cannot go on: the process ends, and its episode is lost
                     break
+                except InvalidStart as exc:  # reported to the client, whose trajectory fails with it, its group dropped
+                    reply = {"invalid_start": str(exc)}
                 except Exception:  # reported to the client, whose trajectory fails with it
                     reply = {"error": traceback.format_exc()}
 
@@ -225,3 +236,10 @@ class StatefulEnv(BaseEnv):
 class EpisodeLost(RuntimeError):
     """Raised when an episode cannot go on (its simulator process or server is gone, or its env gave up on it); its
     trajectory starts over in a new episode."""
+
+
+class InvalidStart(RuntimeError):
+    """Raised by an env that refuses the start its episode was given (its env args): every episode of them would be
+    refused, so its trajectory fails at once, without the new episode a lost one starts over in, and with it its
+    group, whose sessions share the start; the training's replay buffer drops the group for another start
+    (PearAgentLoop.run). The client raises it with the env's message, and the process goes on."""

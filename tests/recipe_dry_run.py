@@ -71,6 +71,8 @@ class RecipeDryRun:
     TRAINING_CLUSTER = {"TRAINER_NNODES": "2", "ROLLOUT_NNODES": "2", "SIM_NNODES": "2"}
     EVALUATION_CLUSTER = {"ROLLOUT_NNODES": "4", "SIM_NNODES": "2"}
     EVAL_STEP = "1"  # an evaluation's checkpoint step
+    # the variables a recipe requires of its user past the cluster's, by the recipe
+    RECIPE_VARIABLES = {"examples/eval/eval_galaxea_dojo.sh": {"ROBOT": "arx"}}
     TIMEOUT_S = 120  # for a recipe to reach its launch
     PANEL_WAIT_S = 30  # for the panel's record to be there when a launch has made its own
     POLL_S = 0.05  # between two looks for it
@@ -159,6 +161,7 @@ esac
             "GPU": gpu,
             "EVAL_STEP": self.EVAL_STEP,
             **cluster,
+            **self.RECIPE_VARIABLES.get(recipe, {}),
             **(user_variables or {}),
         }
         own_variables = {

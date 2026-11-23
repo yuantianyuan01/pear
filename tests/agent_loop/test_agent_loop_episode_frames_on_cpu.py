@@ -39,6 +39,7 @@ LIBERO_LIKE = types.SimpleNamespace(
     CAMERAS=("agentview", "wrist"),
     FRAME_SIZE=(64, 64),
 )
+LIBERO_LIKE.cameras = lambda result: LIBERO_LIKE.CAMERAS  # (BaseEnv.cameras: every result's frames are CAMERAS)
 # a frame of smooth gradients, as a camera's view of surfaces is
 SMOOTH = Image.fromarray(
     np.stack([*np.meshgrid(np.arange(64), np.arange(64)), np.full((64, 64), 32)], axis=-1).astype(np.uint8) * 3
@@ -51,6 +52,7 @@ TWO_ARM = types.SimpleNamespace(
     CAMERAS=("head", "left_wrist", "right_wrist"),
     FRAME_SIZE=(80, 60),
 )
+TWO_ARM.cameras = lambda result: TWO_ARM.CAMERAS
 
 
 class FramedTool(EnvironmentTool):

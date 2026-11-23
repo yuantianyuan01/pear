@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+import pickle
+import socket
+from pathlib import Path
+
+import pytest
+
+from pear.envs.galaxea_dojo import processes as galaxea_dojo_processes
+from pear.envs.galaxea_dojo.env import GalaxeaDojoArxEnv, GalaxeaDojoFrankaEnv
+from pear.envs.galaxea_dojo.processes import GalaxeaDojoProcesses
+from pear.sim.process import SimulatorProcess
+from pear.sim.schemas import ServerContext
+from repository import REPO
+
+PROCESSES_PER_GPU = 40  # a server's processes in the tests' tool config: two MPS daemons' worth
+
+
+class FakeMps:
+    """An MPS control daemon as GalaxeaDojoProcesses starts it: the GPUs of those started, in order."""
+
+    started: list[int] = []
+
+    def __init__(self, pipe_dir: Path, log_path: Path, gpu: int) -> None:
+        self.pipe_dir, self.gpu = pipe_dir, gpu
+
+    def start(self) -> None:
+        self.started.append(self.gpu)
+
+    def variables(self) -> dict[str, str]:
+        return {"CUDA_MPS_PIPE_DIRECTORY": str(self.pipe_dir), "PATH": "/usr/bin"}
+
+
+class Setup:
+    """galaxea_dojo's side of a server on this machine (MPS stood in for), its node's settings in the environment; the
+    server's warm-up processes reply ``warm_up_replies`` in turn."""
+
+    def __init__(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setattr(galaxea_dojo_processes, "MPSDaemon", FakeMps)
+        monkeypatch.setattr(FakeMps, "started", [])
+        self.server_log: list[str] = []
+        # a server on the node's second GPU, with its tool config
+        self.context = ServerContext(
+            {"processes_per_gpu": PROCESSES_PER_GPU, "renderer": "rtx"}, tmp_path / "logs", [1], self.server_log.append
+        )
+        self.root = tmp_path / "galaxea_dojo"
+        # galaxea_dojo's outputs/, a link to the machine's own directory
+        self.root.mkdir()
+        (self.root / GalaxeaDojoProcesses.RTX_SITE / "ovrtx").mkdir(parents=True)  # the rtx renderer's ovrtx
+        (self.root / "outputs").symlink_to(tmp_path / "machine_outputs")
+        self.python = tmp_path / "isaaclab3" / "bin" / "python"
+        monkeypatch.setenv("GALAXEA_DOJO_ROOT", str(self.root))
+        monkeypatch.setenv("GALAXEA_DOJO_PYTHON", str(self.python))
+        monkeypatch.setenv("GALAXEA_DOJO_LOCAL_DIR", str(tmp_path / "local"))
+        monkeypatch.setenv("PATH", "/usr/bin")
+        self.local_dir = tmp_path / "local" / "gpu1"  # in the node's local directory, named by the server's GPU
+        self.warm_ups: list[SimulatorProcess] = []
+        self.requests: list[dict] = []
+        self.replies: list[dict] = []
+        monkeypatch.setattr(SimulatorProcess, "start", lambda process: self.warm_ups.append(process))
+        monkeypatch.setattr(SimulatorProcess, "wait_ready", lambda process, timeout: True)
+        monkeypatch.setattr(SimulatorProcess, "call", self.reply)
+        monkeypatch.setattr(SimulatorProcess, "close", lambda process: None)
+        monkeypatch.setattr(SimulatorProcess, "wait_or_kill", lambda process, timeout: None)
+        monkeypatch.setattr(SimulatorProcess, "poll", lambda process: 0)
+
+    def reply(self, request: dict, timeout: float | None) -> bytes:
+        self.requests.append(request)
+        return pickle.dumps(self.replies.pop(0) if self.replies else {})
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    return Setup(tmp_path, monkeypatch)
+
+
+def test_every_process_runs_galaxea_dojo_s_python_on_its_gpu_behind_its_gpu_s_mps_daemon(setup):
+    processes, max_concurrent_start_n = GalaxeaDojoFrankaEnv.setup_env(setup.context)
+
+    host = socket.gethostname().split(".")[0]
+    assert [process.name for process in processes] == [f"{host}-g1-p{number}" for number in range(PROCESSES_PER_GPU)]
+    assert max_concurrent_start_n == GalaxeaDojoProcesses.MAX_CONCURRENT_START_N
+    assert FakeMps.started == [1, 1]  # PROCESSES_PER_MPS_DAEMON a daemon
+    process = processes[33]  # the second daemon's second process
+    assert (
+        process.command[0] == str(setup.python)
+        and process.command[-1] == "pear.envs.galaxea_dojo.env.GalaxeaDojoFrankaEnv"
+    )
+    assert (process.cwd, process.context_args) == (setup.root, [])
+    variables = process.variables
+    assert variables["CUDA_VISIBLE_DEVICES"] == "0"  # the one GPU its daemon's MPS server exposes
+    assert variables["CUDA_MPS_PIPE_DIRECTORY"].endswith(f"mps/{host}-g1-1")
+    assert variables["WARP_CACHE_PATH"] == str(setup.local_dir / GalaxeaDojoProcesses.WARP_CACHE_DIR_NAME)
+    assert variables["PATH"] == f"{setup.python.parent}:/usr/bin"  # the environment's tools first
+    # pear's tree, the rtx renderer's ovrtx, then galaxea_dojo's checkout
+    assert variables["PYTHONPATH"] == f"{REPO}:{setup.root / GalaxeaDojoProcesses.RTX_SITE}:{setup.root}"
+    assert variables["GIT_OPTIONAL_LOCKS"] == "0"  # galaxea_dojo's git status at a build takes no lock
+    assert variables["GALAXEA_DOJO_RENDERER"] == "rtx"  # the tool config's renderer
+    assert (setup.root / "outputs").resolve().is_dir()  # where galaxea_dojo writes its run records
+
+
+@pytest.mark.parametrize("env_class", [GalaxeaDojoFrankaEnv, GalaxeaDojoArxEnv])
+def test_a_server_warms_up_every_action_mode_on_its_gpu_by_index_before_any_process(setup, env_class):
+    GalaxeaDojoProcesses(setup.context, env_class).setup()
+
+    hold = {part: dict.fromkeys(quantities, 0.0) for part, quantities in env_class.SCHEMA.items()}
+    assert len(setup.warm_ups) == len(env_class.WARM_UP_EPISODES)
+    assert setup.requests == [
+        request
+        for env_args in env_class.WARM_UP_EPISODES
+        for request in ({"op": "warm", "env_args": env_args}, {"op": "step", "action": hold})
+    ]
+    for warm_up in setup.warm_ups:
+        assert (
+            warm_up.variables["CUDA_VISIBLE_DEVICES"] == "1" and warm_up.variables["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+        )
+        assert "CUDA_MPS_PIPE_DIRECTORY" not in warm_up.variables
+    assert FakeMps.started  # the processes' daemons only after the warm-up
+
+
+def test_a_renderer_the_env_class_has_not_fails_the_server(setup):
+    setup.context.config["renderer"] = "rtx-pt"
+
+    with pytest.raises(ValueError, match="rtx-pt"):
+        GalaxeaDojoProcesses(setup.context, GalaxeaDojoFrankaEnv)
+
+
+def test_the_warp_renderer_runs_galaxea_dojo_s_checkout_alone_on_the_path(setup):
+    setup.context.config["renderer"] = "warp"
+    processes, _ = GalaxeaDojoFrankaEnv.setup_env(setup.context)
+
+    assert processes[0].variables["PYTHONPATH"] == f"{REPO}:{setup.root}"
+    assert processes[0].variables["GALAXEA_DOJO_RENDERER"] == "warp"
+
+
+def test_the_rtx_renderer_without_its_ovrtx_fails_the_server(setup):
+    (setup.root / GalaxeaDojoProcesses.RTX_SITE / "ovrtx").rmdir()
+
+    with pytest.raises(FileNotFoundError, match="galaxea_dojo_rtx_site.sh"):
+        GalaxeaDojoProcesses(setup.context, GalaxeaDojoFrankaEnv)
+
+
+def test_a_failed_warm_up_fails_the_server_before_any_process(setup):
+    setup.replies = [{}, {"error": "Traceback: no such asset"}]
+
+    with pytest.raises(RuntimeError, match="no such asset"):
+        GalaxeaDojoFrankaEnv.setup_env(setup.context)
+
+    assert FakeMps.started == []
+
+
+def test_every_process_pins_its_numerical_libraries_cpu_code_paths(setup):
+    processes, _ = GalaxeaDojoFrankaEnv.setup_env(setup.context)
+
+    for process in [*setup.warm_ups, *processes]:  # OpenBLAS's kernel as SimulatorProcess pins it, MKL's by the family
+        assert process.variables["OPENBLAS_CORETYPE"] == "Prescott" and process.variables["MKL_CBWR"] == "COMPATIBLE"
+
+
+def test_a_machine_that_set_another_code_path_is_refused(setup, monkeypatch):
+    monkeypatch.setenv("MKL_CBWR", "AVX2")
+
+    with pytest.raises(ValueError, match="MKL_CBWR=AVX2"):
+        GalaxeaDojoFrankaEnv.setup_env(setup.context)

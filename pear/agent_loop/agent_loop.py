@@ -17,7 +17,7 @@ from pear.agent_loop.protocol import InvalidAction
 from pear.agent_loop.tool_parser import NoToolCall
 from pear.monitor.behavior import is_one_arm, move, turn_coords
 from pear.monitor.progress_tracker import ProgressTracker
-from pear.sim.env import EpisodeLost
+from pear.sim.env import EpisodeLost, InvalidStart
 from pear.utils.file_utils import append_line
 from pear.utils.logging_utils import get_logger
 from pear.utils.system_utils import host_pid
@@ -85,13 +85,26 @@ class PearAgentLoop(ToolAgentLoop):
 
         # each run of the trajectory is an episode of its own, from the row's env args (EpisodeDataset), which the
         # tool closes however the run ends; a run whose episode was lost (a stateful one) cannot go on: the
-        # trajectory starts over in a new episode, the lost run discarded
+        # trajectory starts over in a new episode, the lost run discarded; a start its env refused (InvalidStart)
+        # fails the trajectory at once, and its group with it, which the training's replay buffer drops for another
+        # start: the step's rollout/invalid_starts counts the groups
         for restart in range(self.MAX_RESTARTS + 1):
             self.episode, self.end_reason = Episode(json.loads(kwargs["extra_info"]["env"])), None
             self.turns, self.turn_coords = [], []
             try:
                 output = await super().run(sampling_params, **kwargs)
                 break
+            except InvalidStart as exc:
+                logger.warning(
+                    "INVALID_START env=%s uid=%s episode_uid=%s: %s",
+                    self.episode.env_args,
+                    kwargs["uid"],
+                    self.episode.uid,
+                    exc,
+                )
+                if not validation:  # to the tracker of the launch, which counts the training's groups
+                    ProgressTracker.report_invalid_start(self.config.run_dir, kwargs["uid"])
+                raise
             except EpisodeLost as exc:
                 if restart == self.MAX_RESTARTS:
                     raise

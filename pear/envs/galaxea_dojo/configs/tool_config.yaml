@@ -1,0 +1,24 @@
+# Tool config for actor_rollout_ref.rollout.multi_turn.tool_config_path: galaxea_dojo's tasks of both its robots, its
+# Franka with a Robotiq 2F-85 and its two ARX X5 arms (the conversation, the trajectories' sessions on the run's
+# servers); the config dicts reach EnvironmentTool. A run of one robot's tasks takes tool_config_franka.yaml or
+# tool_config_arx.yaml. The default pool is the Franka's (tool_config_franka.yaml, franka_all.json): the ARX's
+# Robodojo-* (tool_config_arx.yaml, arx_robodojo_all.json) are left out while galaxea_dojo's RoboDojo physics flings
+# objects off the table under its own scripted teacher too. Its variables are resolved by OmegaConf when the file is
+# loaded.
+tools:
+  - class_name: pear.envs.tool.EnvironmentTool
+    config:
+      type: native
+      env_class: pear.envs.galaxea_dojo.env.GalaxeaDojoFrankaEnv  # the robot: its facts and its simulator
+      server_n: ${oc.env:GALAXEA_DOJO_FRANKA_SERVER_N}  # a GPU of a simulator machine each
+      processes_per_gpu: ${oc.env:GALAXEA_DOJO_PROCESSES_PER_GPU,16}  # a server's processes, an episode each
+      renderer: ${oc.env:GALAXEA_DOJO_RENDERER,warp}  # warp (fast) or rtx (truer light, 4-5 GB more a process)
+      log_dir: ${oc.env:PEAR_LOG_DIR}  # the servers' logs and the tool's call log (the recipe: $RUN/sim)
+  - class_name: pear.envs.tool.EnvironmentTool
+    config:
+      type: native
+      env_class: pear.envs.galaxea_dojo.env.GalaxeaDojoArxEnv
+      server_n: ${oc.env:GALAXEA_DOJO_ARX_SERVER_N}
+      processes_per_gpu: ${oc.env:GALAXEA_DOJO_PROCESSES_PER_GPU,16}
+      renderer: ${oc.env:GALAXEA_DOJO_RENDERER,warp}
+      log_dir: ${oc.env:PEAR_LOG_DIR}

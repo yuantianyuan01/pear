@@ -324,6 +324,7 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
         "rollout/end_reason/parse": 0,
         "rollout/end_reason/budget": 0,
         "rollout/frames_write_failures": 0,  # every frames file written
+        "rollout/invalid_starts": 0,  # every start played
         # both successes: no failure's keys
         "rollout/grounding/coord_turn_frac": 0.5,
         "rollout/grounding/coords_per_turn": 1.5,
@@ -379,6 +380,7 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
             data["rollout/all_fail_groups"],
             data["rollout/all_pass_groups"],
             data["rollout/frames_write_failures"],
+            data["rollout/invalid_starts"],
         ) == (
             stats["finished"],
             stats["success"],
@@ -387,6 +389,7 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
             stats["zero"],
             stats["one"],
             stats["frames_write_failures"],
+            stats["invalid_starts"],
         )
         assert ("rollout/success_rate" in data) == (stats["finished"] > 0)
         behavior = {

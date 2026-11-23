@@ -16,7 +16,14 @@ from pear.monitor.behavior import BehaviorWindow, EnvClassSpec, is_one_arm, move
 from pear.monitor.rollout_window import RolloutWindows, window_stats
 
 ROLLOUT_N = 2  # the episodes of a prompt group
-FAMILIES = ("libero", "libero_plus", "libero_pro", "robolab", "robodojo")  # the packages of pear/envs with env classes
+FAMILIES = (
+    "libero",
+    "libero_plus",
+    "libero_pro",
+    "robolab",
+    "robodojo",
+    "galaxea_dojo",
+)  # the packages of pear/envs with env classes
 STILL = {"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}  # an arm change of nothing
 ARM = ("x", "y", "z", "roll", "pitch", "yaw")
 

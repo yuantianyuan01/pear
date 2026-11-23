@@ -56,8 +56,9 @@ class SimulatorChecker:
         if "error" in result:
             raise SystemExit(f"{result['error']}see {process.log_path}")
         frame_sizes = [frame.size for frame in result["images"]]
-        if len(frame_sizes) != len(self.env_class.CAMERAS):
-            raise SystemExit(f"{len(frame_sizes)} frames for the cameras {self.env_class.CAMERAS}")
+        cameras = self.env_class.cameras(result)
+        if len(frame_sizes) != len(cameras):
+            raise SystemExit(f"{len(frame_sizes)} frames for the cameras {cameras}")
         if self.action is not None and not result["executed"]:
             raise SystemExit(f"the action {self.action} moved nothing; see {process.log_path}")
         print(

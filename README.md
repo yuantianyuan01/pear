@@ -37,7 +37,7 @@ PEAR trains with:
 
 PEAR evaluates with:
 
-- Robotic benchmarks: LIBERO, LIBERO-Plus, LIBERO-Pro, RoboDojo and RoboLab-120
+- Robotic benchmarks: LIBERO, LIBERO-Plus, LIBERO-Pro, RoboDojo, RoboLab-120 and galaxea_dojo
 - General benchmarks: nine reasoning, coding and vision benchmarks through [EvalScope](https://github.com/modelscope/evalscope)
 
 PEAR deploys with:
@@ -76,6 +76,9 @@ Then start a Ray cluster and launch your first run:
 | [LIBERO-Pro](https://github.com/Zxy-MLlab/LIBERO-PRO) | Franka | MuJoCo | evaluation |
 | [RoboDojo](https://arxiv.org/abs/2607.04434) | dual-arm ARX | Isaac Sim | training, evaluation |
 | [RoboLab-120](https://github.com/NVlabs/RoboLab) | Franka with a Robotiq gripper | Isaac Sim | evaluation |
+| galaxea_dojo | Franka with a Robotiq gripper, dual-arm ARX | Isaac Lab 3.0 + Newton | training, evaluation |
+
+To add another simulator suite, follow [Adding a simulator suite](docs/guides/adding_a_simulator_suite.md).
 
 ## Supported Embodiments for Deployment
 
