@@ -98,6 +98,12 @@ class GalaxeaDojoEnv(StatefulEnv):
         return "/".join([env_args["task"], *kinds, *stage])
 
     @classmethod
+    def stage_note(cls, env_args: dict[str, Any]) -> str | None:
+        """The sentence that follows the instruction of a start partway through its task (None: a start the instruction
+        describes as it is). RoboDojo's reset points (the ARX's: init, object_0, eval_layout) start their tasks."""
+        return None
+
+    @classmethod
     def cameras(cls, result: EnvResult) -> tuple[str, ...]:
         # those of the robot's cameras the episode's task renders
         return tuple(result["cameras"])
@@ -112,6 +118,7 @@ class GalaxeaDojoEnv(StatefulEnv):
         import galaxea_dojo
         import gymnasium
 
+        note = self.stage_note({"task": self.task, "reset_point": self.reset_point, **self.overrides})
         configuration = galaxea_dojo.make_config(self.task, 1, **self.overrides)
         if configuration.robot_type != self.ROBOT.TYPE:
             raise ValueError(f"{self.task} runs {configuration.robot_type}, not {self.ROBOT.TYPE}")
@@ -152,7 +159,9 @@ class GalaxeaDojoEnv(StatefulEnv):
             instructions = info["instruction"]
         if not instructions or not str(instructions[0]).strip():
             raise ValueError(f"{self.task} gives no instruction (env.instructions or info['instruction'])")
-        self.instruction = str(instructions[0]).strip()
+        # the instruction names the whole task: a staged start says, after it, what is done and what remains
+        instruction = str(instructions[0]).strip()
+        self.instruction = instruction if note is None else f"{instruction}\n\n{note}"
 
         self.camera_keys = [key for key in self.ROBOT.CAMERA_NAME_BY_KEY if key in observation["policy"]]
         if not self.camera_keys:
@@ -252,8 +261,76 @@ class GalaxeaDojoEnv(StatefulEnv):
         }
 
 
+_PARTWAY, _NEAR_END = "This episode starts partway through the task: ", "This episode starts near the end of the task: "
+_RECLOSE = (
+    _NEAR_END + "the food has already been put in, heated and taken back out onto the plate, and the {part} is still "
+    "{state}; what remains is to return the {part} to its original position."
+)
+_MANIPULATE = {
+    "pre_grasp": _PARTWAY + "the open gripper has already been brought to the object to pick up; what remains is "
+    "to pick it up and do the rest of the task.",
+    "grasped": _PARTWAY + "the object has already been grasped and lifted above where it lay; what remains is the rest "
+    "of the task.",
+    "pre_place": _NEAR_END + "the object has already been grasped and carried to a few centimeters above its goal "
+    "position; what remains is to finish the task there.",
+}
+_PLUG_IN = {
+    "pre_grasp": _PARTWAY + "the open gripper has already been brought near the plug; what remains is to pick it up "
+    "and do the rest of the task.",
+    "pre_plugin": _PARTWAY + "the plug has already been picked up and is held a few centimeters in front of where it "
+    "plugs in; what remains is to plug it in.",
+    "engaged": _NEAR_END + "the plug is already held a few millimeters in front of where it plugs in, lined up with "
+    "it; what remains is to plug it in fully.",
+}
+
+
 class GalaxeaDojoFrankaEnv(GalaxeaDojoEnv):
     """galaxea_dojo's tasks of its Franka with a Robotiq 2F-85 (Manipulate, Appliance-*, Connector-*, NIST)."""
+
+    # A staged start (a reset point past its task's first) begins partway through the task its instruction names: the
+    # sentence after the instruction says what is done and what remains, from galaxea_dojo's description of the reset
+    # point (ResetPoint, and Manipulate's rotate turn at pre_place: 65-85% of the target's), as the start's first frames
+    # show it. By task, its kind (STAGE_KINDS; None: the task's kinds start alike) and reset point.
+    STAGE_KINDS = {"Manipulate-v0": "mode", "Assembly-NIST-Single-v0": "task_mode", "Connector-RJ45-v0": "subtask"}
+    STAGE_NOTES = {
+        ("Appliance-Microwave-v0", None, "pre_reclose"): _RECLOSE.format(part="door", state="open"),
+        ("Appliance-Oven-v0", None, "pre_reclose"): _RECLOSE.format(part="door", state="open"),
+        ("Appliance-AirFryer-v0", None, "pre_reclose"): _RECLOSE.format(part="basket", state="pulled out"),
+        ("Appliance-RiceCooker-v0", None, "pre_reclose"): _RECLOSE.format(part="lid", state="open"),
+        ("Appliance-Toaster-v0", None, "pre_serve"): _PARTWAY + "the toast has already been put into the toaster and "
+        "toasted, and it stands popped up in the slots; what remains is to return all of it to the original plate.",
+        **{("Manipulate-v0", mode, point): note for mode in ("move", "offset") for point, note in _MANIPULATE.items()},
+        ("Manipulate-v0", "offset_above", "pre_grasp"): _MANIPULATE["pre_grasp"],
+        ("Manipulate-v0", "offset_above", "grasped"): _MANIPULATE["grasped"],
+        ("Manipulate-v0", "offset_above", "pre_place"): _NEAR_END + "the object has already been grasped and carried "
+        "to a few centimeters above the position where it is to be held; what remains is to finish the task there.",
+        ("Manipulate-v0", "rotate", "pre_grasp"): _MANIPULATE["pre_grasp"],
+        ("Manipulate-v0", "rotate", "grasped"): _MANIPULATE["grasped"],
+        ("Manipulate-v0", "rotate", "pre_place"): _NEAR_END + "the object has already been grasped, turned in the "
+        "requested direction by about 65 to 85 percent of the requested angle and carried to a few centimeters above "
+        "where it is to be set down; what remains is to finish the task there.",
+        ("Assembly-NIST-Single-v0", "assemble", "pre_grasp"): _PARTWAY + "the open gripper has already been brought "
+        "just above the part; what remains is to pick it up and do the rest of the task.",
+        ("Assembly-NIST-Single-v0", "assemble", "pre_engage"): _PARTWAY + "the part has already been picked up and is "
+        "held above its place on the board, roughly lined up with it; what remains is the rest of the task.",
+        ("Assembly-NIST-Single-v0", "assemble", "near_goal"): _NEAR_END + "the part is already held lined up at the "
+        "entry of its place on the board; what remains is the rest of the task.",
+        ("Assembly-NIST-Single-v0", "disassemble", "pre_grasp"): _PARTWAY + "the open gripper has already been brought "
+        "just above the part on the board; what remains is to grasp it and do the rest of the task.",
+        ("Assembly-NIST-Single-v0", "disassemble", "pre_engage"): _PARTWAY + "the gripper has already closed on the "
+        "part, which is still mounted on the board; what remains is the rest of the task.",
+        ("Assembly-NIST-Single-v0", "disassemble", "near_goal"): _NEAR_END + "the part has already been taken off the "
+        "board and is held in the gripper; what remains is the rest of the task.",
+        **{("Connector-IO-v0", None, point): note for point, note in _PLUG_IN.items()},
+        **{("Connector-PowerPlug-v0", None, point): note for point, note in _PLUG_IN.items()},
+        **{("Connector-RJ45-v0", "insert", point): note for point, note in _PLUG_IN.items()},
+        ("Connector-RJ45-v0", "extract", "pre_grasp"): _PARTWAY + "the open gripper has already been brought near the "
+        "plug, which is still in its port; what remains is to unplug it.",
+        ("Connector-RJ45-v0", "extract", "pre_plugin"): _PARTWAY + "the gripper has already been brought to a few "
+        "centimeters from the plug, which is still in its port; what remains is to unplug it.",
+        ("Connector-RJ45-v0", "extract", "engaged"): _PARTWAY + "the gripper is already at the plug, which is still in "
+        "its port, with the plug between its fingers; what remains is to unplug it.",
+    }
 
     ROBOT = FrankaRobot
     SCHEMA = FrankaRobot.SCHEMA
@@ -267,6 +344,18 @@ class GalaxeaDojoFrankaEnv(GalaxeaDojoEnv):
         {"task": "Connector-PowerPlug-v0", "reset_point": "initial", "seed": 0, "power_profile": "gb_2p"},
         {"task": "Assembly-NIST-Single-v0", "reset_point": "initial", "seed": 0, "enable_wrist_camera": True},
     )
+
+    @classmethod
+    def stage_note(cls, env_args: dict[str, Any]) -> str | None:
+        """STAGE_NOTES' sentence for a staged start, None for a task's first reset point; a staged start without one
+        raises (its instruction would name steps already done as still to do)."""
+        if env_args["reset_point"] in ("initial", "episode_start"):
+            return None
+        task = env_args["task"]
+        key = (task, env_args[cls.STAGE_KINDS[task]] if task in cls.STAGE_KINDS else None, env_args["reset_point"])
+        if key not in cls.STAGE_NOTES:
+            raise ValueError(f"{cls.task_name(env_args)}: a staged start without a note (STAGE_NOTES {key})")
+        return cls.STAGE_NOTES[key]
 
 
 class GalaxeaDojoArxEnv(GalaxeaDojoEnv):

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import itertools
+import json
 import os
 import shutil
 import socket
@@ -11,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from pear.agent_loop.dataset import EpisodeDataset
 from pear.envs.galaxea_dojo import env as galaxea_dojo_env
 from pear.envs.galaxea_dojo.env import GalaxeaDojoArxEnv, GalaxeaDojoFrankaEnv
 from pear.sim.env import EpisodeLost, InvalidStart
@@ -247,6 +250,45 @@ def test_an_instruction_may_come_from_the_env_s_method(galaxea_dojo):
     galaxea_dojo.env.unwrapped.instructions = lambda: ["把餐盘上的甜桃放入微波炉"]
 
     assert GalaxeaDojoFrankaEnv(**FRANKA_ARGS).open()["instruction"] == "把餐盘上的甜桃放入微波炉"
+
+
+def test_a_staged_start_s_instruction_says_what_is_done_and_what_remains(galaxea_dojo):
+    galaxea_dojo.env.unwrapped.instructions = ["把餐盘上的吐司放入烤面包机，启动并等待3秒，再将全部食物取回原餐盘。"]
+    toaster = {"task": "Appliance-Toaster-v0", "reset_point": "pre_serve", "seed": 4, "enable_wrist_camera": True}
+
+    instruction = GalaxeaDojoFrankaEnv(**toaster).open()["instruction"]
+
+    note = GalaxeaDojoFrankaEnv.STAGE_NOTES[("Appliance-Toaster-v0", None, "pre_serve")]
+    assert instruction == "把餐盘上的吐司放入烤面包机，启动并等待3秒，再将全部食物取回原餐盘。\n\n" + note
+    assert note.startswith("This episode starts partway through the task: the toast has already been put into")
+
+
+def test_a_staged_start_without_a_note_is_refused_before_its_scene_is_built(galaxea_dojo):
+    galaxea_dojo.env.unwrapped.instructions = ["move the gripper"]
+
+    with pytest.raises(ValueError, match="grip_move/grasped: a staged start without a note"):
+        GalaxeaDojoFrankaEnv(**(FRANKA_ARGS | {"mode": "grip_move", "reset_point": "grasped"})).open()
+    assert galaxea_dojo.made is None
+
+
+@pytest.mark.parametrize("pool", ["franka_all", "franka_val", "franka_val4"])
+def test_every_staged_start_of_a_franka_pool_has_one_sentence_after_its_instruction(pool):
+    episode_file = json.loads((Path(galaxea_dojo_env.__file__).with_name("configs") / f"{pool}.json").read_text())
+    notes = {}
+    for product in episode_file["env"]:
+        values = [EpisodeDataset._parse_range(v) if isinstance(v, str) else list(v) for v in product.values()]
+        for combination in itertools.product(*values):
+            env_args = dict(zip(product, combination, strict=True))
+            notes[GalaxeaDojoFrankaEnv.task_name(env_args)] = GalaxeaDojoFrankaEnv.stage_note(env_args)
+
+    staged = {name: note for name, note in notes.items() if note is not None}
+    # a task's first reset point keeps its instruction as it is; a staged one (its name ends in its reset point) not
+    assert all(note is None for name, note in notes.items() if name not in staged)
+    if pool == "franka_all":  # the mix's 72 tasks: 19 of them at their first reset point
+        assert len(notes) == 72 and len(staged) == 53
+    for note in staged.values():
+        assert note.startswith(("This episode starts partway through the task: ", "This episode starts near the end"))
+        assert note.count(".") == 1 and note.endswith(".") and "; what remains is " in note
 
 
 def test_a_task_without_an_instruction_is_refused(galaxea_dojo):
