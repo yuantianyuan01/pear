@@ -262,6 +262,9 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
                 "turn_coords": [3, 0],
                 "moves": [moved],
                 "capped_turns": int(uid == "won"),
+                # the "split" group's failure loops in its second turn
+                "loop_turns": int(uid == "split" and not success),
+                "loop_tokens": 2000 * int(uid == "split" and not success),
                 "env_class": "LiberoEnv",
                 "frames": "saved",
             }
@@ -370,6 +373,15 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
         # no turn of the step's episodes closed at the cap of its thinking
         "rollout/think_cap/by_env/LiberoEnv/capped_episodes": 0,
         "rollout/think_cap/by_env/LiberoEnv/capped_turn_frac": 0.0,
+        # no loop: the looping episode ended in the first step
+        "rollout/repetition/by_env/LiberoEnv/loop_episodes": 0,
+        "rollout/repetition/by_env/LiberoEnv/loop_turns": 0,
+        "rollout/repetition/by_env/LiberoEnv/loop_tokens": 0,
+    }
+    assert {key: value for key, value in logged[1].items() if key.startswith("rollout/repetition/")} == {
+        "rollout/repetition/by_env/LiberoEnv/loop_episodes": 1,
+        "rollout/repetition/by_env/LiberoEnv/loop_turns": 1,
+        "rollout/repetition/by_env/LiberoEnv/loop_tokens": 2000,
     }
     # every step's are window_stats of the launch's episodes since the step before, each counted once
     launch = []
@@ -400,7 +412,7 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
         behavior = {
             key: value
             for key, value in data.items()
-            if key.startswith(("rollout/grounding/", "rollout/move/", "rollout/think_cap/"))
+            if key.startswith(("rollout/grounding/", "rollout/move/", "rollout/think_cap/", "rollout/repetition/"))
         }
         assert behavior == stats["behavior"]  # none in a step where no episode ended
         assert not any(key.startswith("progress/") for key in data)

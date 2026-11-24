@@ -152,7 +152,7 @@ class CapHarness:
         self.loop.answer_allowance = tool.config.get("turn_answer_allowance")
         self.loop.think_close_ids = None if self.loop.think_cap is None else tokens(THINK_CLOSE)
         self.loop.episode, self.loop.end_reason, self.loop.seen_state = Episode({}), None, {}
-        self.loop.turns, self.loop.turn_coords = [], []
+        self.loop.turns, self.loop.turn_coords, self.loop.loop_spans = [], [], []
         agent_data = AgentData([{"role": "user", "content": "the frames"}], [], None, None, None, {}, "session", {})
         agent_data.prompt_ids = tokens(PROMPT) + [ord("e")] * used
         agent_data.response_mask, agent_data.response_logprobs = [1] * used, [LOG_PROB] * used

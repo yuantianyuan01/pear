@@ -15,6 +15,7 @@ from tensordict import TensorDict
 from transfer_queue import KVBatchMeta
 
 from pear.agent_loop.episode import EndReason
+from pear.agent_loop.repetition import LOOP_PENALTY_TOKENS
 from pear.envs.tool import EnvironmentTool
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.trainer.replay_buffer import PearReplayBuffer
@@ -164,6 +165,9 @@ class PearTrainerMixin(SessionCapMixin):
         # the task sampler counts the outcomes of the groups the DAPO filter judges
         if config.task_sampling.enable and not config.algorithm.filter_groups.enable:
             raise ValueError("task_sampling.enable=true requires algorithm.filter_groups.enable=true")
+        repetition_penalty = float(config.repetition_penalty)
+        if repetition_penalty < 0.0:
+            raise ValueError(f"repetition_penalty={repetition_penalty}: 0 (off) or a loop span's advantage, negated")
 
         super().__init__(config)
         # restored in-flight prompt groups the refill sends first, under the session cap
@@ -172,6 +176,11 @@ class PearTrainerMixin(SessionCapMixin):
         self._restored_keys: set[str] = set()
         # the launch's progress tracker, which the runner claimed as the launch began (PearTaskRunner.run)
         self.progress_tracker: ray.actor.ActorHandle | None = None
+
+    def _replay_buffer_kwargs(self, replay_buffer_kwargs: dict[str, Any]) -> dict[str, Any]:
+        # a repetition penalty trains the looping trajectories of the groups the DAPO filter evicts on their loops
+        keep_loops = float(self.config.repetition_penalty) > 0.0
+        return {**super()._replay_buffer_kwargs(replay_buffer_kwargs), "keep_loops": keep_loops}
 
     def _init_dataloader(self) -> None:
         super()._init_dataloader()
@@ -254,6 +263,7 @@ class PearTrainerMixin(SessionCapMixin):
         # the trajectories the checkpoint's transfer queue holds, which an earlier launch's agent loops stored
         items = tq.kv_list(partition_id="train").get("train", {})
         self._restored_keys = {key for key, tag in items.items() if not tag.get("is_prompt", False)}
+        self.replay_buffer.restored_keys = self._restored_keys  # one stored before its loop spans were has none
 
         if self.task_sampler is not None:
             self._load_task_sampler()
@@ -503,10 +513,11 @@ class PearTrainerMixin(SessionCapMixin):
         # others (among training/rollout_failure/evicted_samples): 0 while every start is played
         metrics["rollout/invalid_starts"] = stats["invalid_starts"]
         # the grounding in the turns' thinking and the actions' movement (rollout/grounding/*, rollout/move/*), over
-        # every env class and each of the tool config's (by_env/<class>/, with its counts), and each env class's turns
-        # whose thinking was closed at its tool's cap (rollout/think_cap/by_env/<class>/), each ratio left out when
-        # the window has no turn or action it reads; an episode's turns and actions count whole in the step where it
-        # ended, so behind a per-policy-version analysis, its failures most (pear.monitor.behavior)
+        # every env class and each of the tool config's (by_env/<class>/, with its counts), each env class's turns
+        # whose thinking was closed at its tool's cap (rollout/think_cap/by_env/<class>/) and its loops
+        # (rollout/repetition/by_env/<class>/), each ratio left out when the window has no turn or action it reads;
+        # an episode's turns and actions count whole in the step where it ended, so behind a per-policy-version
+        # analysis, its failures most (pear.monitor.behavior)
         metrics.update(stats["behavior"])
 
         # the batch's trajectories, without its padding rows (verl's copies of one of them)
@@ -563,6 +574,67 @@ class PearTrainerMixin(SessionCapMixin):
             metrics["training/turn_tokens/thinking/later_turns/mean"] = float(np.mean(later_thinking))
 
         return metrics
+
+    def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
+        batch = super()._compute_advantage(batch, metrics)
+        if float(self.config.repetition_penalty) > 0.0:
+            self._penalize_loops(batch, metrics)
+
+        return batch
+
+    def _penalize_loops(self, batch: KVBatchMeta, metrics: dict) -> None:
+        """The repetition penalty (repetition_penalty: a), on the advantages GRPO gave the batch in the transfer queue:
+        the first LOOP_PENALTY_TOKENS generated tokens of each of a trajectory's loop spans (its extra_fields'
+        loop_spans, each loop from its onset to its end: PearAgentLoop) get the advantage -a, its other tokens keep
+        theirs (a loop's later tokens, and a turn's recovery and action after a loop, too). A loop-only trajectory
+        (tagged PearReplayBuffer.LOOP_ONLY_TAG: a looping one of a group the DAPO filter evicted, alone in the batch)
+        trains on those tokens alone: its other tokens' advantage 0 and out of its response_mask and loss_mask, so that
+        neither the loss nor its token-mean's count of the mini-batch's tokens takes them. The rows with a span, the
+        loop-only ones and the tokens given -a go to rollout/repetition/*. A trajectory a checkpoint's transfer queue
+        held may come from an agent loop that recorded no loop spans: it has none."""
+        penalty = float(self.config.repetition_penalty)
+        rows = [(key, tag) for key, tag in zip(batch.keys, batch.tags, strict=True) if not tag.get("is_padding", False)]
+        data = tq.kv_batch_get(
+            keys=[key for key, _ in rows], partition_id=batch.partition_id, select_fields=["extra_fields"]
+        )
+        spans = {}  # by key: its loop spans and whether it is loop-only
+        for (key, tag), fields in zip(rows, data.pop("extra_fields").tolist(), strict=True):
+            if "loop_spans" not in fields and key in self._restored_keys:
+                continue
+            if fields["loop_spans"]:
+                spans[key] = (fields["loop_spans"], bool(tag.get(PearReplayBuffer.LOOP_ONLY_TAG)))
+
+        penalized_n = 0
+        if spans:
+            keys = list(spans)
+            fields = ["advantages", "response_mask", "loss_mask"]
+            data = tq.kv_batch_get(keys=keys, partition_id=batch.partition_id, select_fields=fields)
+            advantages, response_masks, loss_masks = (list(data[field].unbind()) for field in fields)
+            for row, key in enumerate(keys):
+                key_spans, loop_only = spans[key]
+                generated = response_masks[row].bool()
+                penalized = torch.zeros(len(generated), dtype=torch.bool)
+                for start, end in key_spans:
+                    if not 0 <= start < end <= len(generated):
+                        raise ValueError(f"{key}'s loop span [{start}, {end}) is not in its {len(generated)} tokens")
+                    # the span's first generated tokens, past any it holds of the turn's injected THINK_CLOSE
+                    positions = start + torch.nonzero(generated[start:end]).flatten()[:LOOP_PENALTY_TOKENS]
+                    penalized[positions] = True
+                kept = torch.zeros_like(advantages[row]) if loop_only else advantages[row]
+                advantages[row] = torch.where(penalized, torch.full_like(kept, -penalty), kept)
+                if loop_only:
+                    response_masks[row] = response_masks[row] * penalized
+                    loss_masks[row] = loss_masks[row] * penalized
+                penalized_n += int(penalized.sum())
+            output = {
+                field: torch.nested.as_nested_tensor(values, layout=torch.jagged)
+                for field, values in zip(fields, (advantages, response_masks, loss_masks), strict=True)
+            }
+            tq.kv_batch_put(keys=keys, partition_id=batch.partition_id, fields=TensorDict(output, batch_size=len(keys)))
+
+        metrics["rollout/repetition/penalized_rows"] = len(spans)
+        metrics["rollout/repetition/loop_only_rows"] = sum(loop_only for _, loop_only in spans.values())
+        metrics["rollout/repetition/penalized_tokens"] = penalized_n
 
     def _shape_scores(self, data: DataProto, batch_keys: list[str], metrics: dict) -> None:
         """The length bonus of each group's successes (length_bonus: λ), in the rewards GRPO's advantages take: a success

@@ -44,6 +44,10 @@ DUMP_FRACTION=${DUMP_FRACTION:-0}
 # stay 0, and the DAPO filter and every success metric still go by success (pear/configs/training.yaml, length_bonus).
 # Applied per step: rollout/length_bonus/{mean,min,max,groups}. A number from 0 (off) to 0.5
 LENGTH_BONUS=${LENGTH_BONUS:-0}
+# a of the repetition penalty: the first 1024 tokens of a turn's loop, from its onset, get the advantage -a; the
+# episode's other tokens and its reward stay; a looping episode of a group the DAPO filter evicts trains on those
+# alone (pear/configs/training.yaml, repetition_penalty). Counted per step: rollout/repetition/*. A number, 0: off
+REPETITION_PENALTY=${REPETITION_PENALTY:-0}
 # every episode's camera frames as the model saw them turn by turn, training's and validation's, one file per episode
 # in RUN/frames/<UTC hour>/<episode uid>.zip (JPEG q90: ~1.7 MiB per LIBERO episode, ~3 GB per step); false: none
 SAVE_FRAMES=${SAVE_FRAMES:-true}
@@ -77,6 +81,10 @@ source "$ROOT/examples/models/qwen3_8_27b_pear/qwen3_8_27b.sh"
 if ! [[ $LENGTH_BONUS =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] ||
   ! awk -v bonus="$LENGTH_BONUS" 'BEGIN { exit !(bonus <= 0.5) }'; then
   echo "LENGTH_BONUS=$LENGTH_BONUS: a number from 0 to 0.5"
+  exit 1
+fi
+if ! [[ $REPETITION_PENALTY =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]]; then
+  echo "REPETITION_PENALTY=$REPETITION_PENALTY: a number, 0 or more"
   exit 1
 fi
 case "$FREEZE_VISION" in
@@ -133,6 +141,7 @@ TRAINER_ARGS=(
   trainer.val_before_train="$VAL_BEFORE_TRAIN"
   trajectory_dump.group_fraction="$DUMP_FRACTION"
   length_bonus="$LENGTH_BONUS"
+  repetition_penalty="$REPETITION_PENALTY"
   episode_frames.save="$SAVE_FRAMES"
   trainer.total_training_steps="$STEPS"
   trainer.total_epochs="$EPOCHS"

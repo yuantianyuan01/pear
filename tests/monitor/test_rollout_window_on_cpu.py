@@ -32,6 +32,8 @@ def ended(uid: str, success: bool, end_reason: str = "env", task: str = "task_1"
         "turn_coords": [],
         "moves": [],
         "capped_turns": 0,
+        "loop_turns": 0,
+        "loop_tokens": 0,
     }
 
 
@@ -233,6 +235,9 @@ def by_definition(records: list[dict], window_start: int, rollout_n: int, prior_
             "rollout/grounding/by_env/LiberoEnv/turns": 0,
             "rollout/move/by_env/LiberoEnv/actions": 0,
             "rollout/think_cap/by_env/LiberoEnv/capped_episodes": 0,
+            "rollout/repetition/by_env/LiberoEnv/loop_episodes": 0,
+            "rollout/repetition/by_env/LiberoEnv/loop_turns": 0,
+            "rollout/repetition/by_env/LiberoEnv/loop_tokens": 0,
         },
     }
 

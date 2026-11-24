@@ -56,7 +56,11 @@ LIBERO_COUNTS = {
     "rollout/grounding/by_env/LiberoEnv/turns": 0,
     "rollout/move/by_env/LiberoEnv/actions": 0,
     "rollout/think_cap/by_env/LiberoEnv/capped_episodes": 0,
+    "rollout/repetition/by_env/LiberoEnv/loop_episodes": 0,
+    "rollout/repetition/by_env/LiberoEnv/loop_turns": 0,
+    "rollout/repetition/by_env/LiberoEnv/loop_tokens": 0,
 }
+NO_LOOPS = {f"rollout/repetition/{key}": 0 for key in ("loop_episodes", "loop_turns", "loop_tokens")}  # of one env
 
 
 def aggregates(behavior: dict) -> dict:
@@ -81,11 +85,13 @@ def ended(
     calls: list[tuple[dict, int, str | None]],
     env_class: str = "LiberoEnv",
     capped_turns: int = 0,
+    loop_turns: int = 0,
+    loop_tokens: int = 0,
 ) -> dict:
     """An episode's record as PearAgentLoop.run reports it: its EPISODE_END record of ``env_class`` with what the
     behavior metrics read of its turns' ``texts`` and of the ``calls`` (action, executed, outcome) the environment
-    carried out, ``capped_turns`` of its turns closed at the cap of their thinking; the environment ended it, a failure
-    too (its steps ran out)."""
+    carried out, ``capped_turns`` of its turns closed at the cap of their thinking, ``loop_turns`` looping with
+    ``loop_tokens`` in their loops; the environment ended it, a failure too (its steps ran out)."""
     return {
         "env_class": env_class,
         "uid": uid,
@@ -97,6 +103,8 @@ def ended(
         "turn_coords": [turn_coords(text, "</think>") for text in texts],
         "moves": [move(*call) for call in calls],
         "capped_turns": capped_turns,
+        "loop_turns": loop_turns,
+        "loop_tokens": loop_tokens,
     }
 
 
@@ -198,6 +206,7 @@ def test_a_window_s_grounding_and_movement_split_by_success():
         "rollout/move/actions": 4,
         "rollout/think_cap/capped_episodes": 0,
         "rollout/think_cap/capped_turn_frac": 0.0,
+        **NO_LOOPS,
     }
 
 
@@ -284,6 +293,8 @@ def test_a_mixed_run_s_window_has_each_family_s_metrics_and_those_of_its_one_arm
             [(franka(seconds=2.0), 0, "reached"), (franka(x=1.0), 4, "stopped")],
             env_class="FrankaEnv",
             capped_turns=1,
+            loop_turns=1,
+            loop_tokens=1500,
         ),
         ended("arx", True, ["</think>{}", "(55, 66)</think>{}", "</think>{}"], [], env_class="ArxEnv", capped_turns=1),
     ]
@@ -381,6 +392,16 @@ def test_a_mixed_run_s_window_has_each_family_s_metrics_and_those_of_its_one_arm
         "rollout/think_cap/by_env/FrankaEnv/capped_turn_frac": 1.0,
         "rollout/think_cap/by_env/ArxEnv/capped_episodes": 1,
         "rollout/think_cap/by_env/ArxEnv/capped_turn_frac": 1 / 3,
+        # each family's loops: Franka's one turn loops
+        "rollout/repetition/by_env/LiberoEnv/loop_episodes": 0,
+        "rollout/repetition/by_env/LiberoEnv/loop_turns": 0,
+        "rollout/repetition/by_env/LiberoEnv/loop_tokens": 0,
+        "rollout/repetition/by_env/FrankaEnv/loop_episodes": 1,
+        "rollout/repetition/by_env/FrankaEnv/loop_turns": 1,
+        "rollout/repetition/by_env/FrankaEnv/loop_tokens": 1500,
+        "rollout/repetition/by_env/ArxEnv/loop_episodes": 0,
+        "rollout/repetition/by_env/ArxEnv/loop_turns": 0,
+        "rollout/repetition/by_env/ArxEnv/loop_tokens": 0,
     }
     assert behavior == pytest.approx(expected)
     assert set(behavior) == set(expected)
@@ -396,6 +417,11 @@ def test_a_window_has_the_counts_of_every_env_class_of_the_tool_config_and_no_ra
         "rollout/think_cap/by_env/LiberoEnv/capped_episodes": 0,
         "rollout/think_cap/by_env/FrankaEnv/capped_episodes": 0,
         "rollout/think_cap/by_env/ArxEnv/capped_episodes": 0,
+        **{
+            f"rollout/repetition/by_env/{name}/{key}": 0
+            for name in ("LiberoEnv", "FrankaEnv", "ArxEnv")
+            for key in ("loop_episodes", "loop_turns", "loop_tokens")
+        },
     }
     assert window_stats([], 0, ROLLOUT_N, {}, MIXED)["behavior"] == counts
 
@@ -407,8 +433,13 @@ def test_a_window_has_the_counts_of_every_env_class_of_the_tool_config_and_no_ra
         "rollout/grounding/turns": 0,
         "rollout/move/actions": 0,
         "rollout/think_cap/capped_episodes": 0,
+        **NO_LOOPS,
     }
-    assert of_env(behavior, "ArxEnv") == {"rollout/grounding/turns": 0, "rollout/think_cap/capped_episodes": 0}
+    assert of_env(behavior, "ArxEnv") == {
+        "rollout/grounding/turns": 0,
+        "rollout/think_cap/capped_episodes": 0,
+        **NO_LOOPS,
+    }
     assert (
         behavior["rollout/grounding/by_env/LiberoEnv/turns"],
         behavior["rollout/move/by_env/LiberoEnv/actions"],
@@ -453,6 +484,11 @@ def test_a_window_refuses_an_unknown_env_class_two_arm_moves_an_unnamed_outcome_
     # more turns closed at the cap of their thinking than turns
     with pytest.raises(ValueError, match="FrankaEnv has 2 capped turns of 1"):
         windows.add(ended("franka", False, ["</think>"], [], "FrankaEnv", capped_turns=2))
+    # more looping turns than turns, and looping turns without their loops' tokens
+    with pytest.raises(ValueError, match="FrankaEnv has 2 looping turns of 1 with 900 loop tokens"):
+        windows.add(ended("franka", False, ["</think>"], [], "FrankaEnv", loop_turns=2, loop_tokens=900))
+    with pytest.raises(ValueError, match="FrankaEnv has 1 looping turns of 1 with 0 loop tokens"):
+        windows.add(ended("franka", False, ["</think>"], [], "FrankaEnv", loop_turns=1))
 
     assert windows.stats() == before  # each refused as a whole
     # two env classes of one name would mix their by_env keys

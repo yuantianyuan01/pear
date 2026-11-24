@@ -280,6 +280,7 @@ def test_a_dumped_episode_is_one_line_with_every_turn_s_text_action_state_outcom
             "gen_tokens": len(tokens(TEXTS[0])),
             "think_tokens": len("The bowl is below."),
             "think_capped": False,
+            "loop_tokens": 0,
             "action": REACH,
             "parse_failure": None,
             "outcome": "reached",
@@ -295,6 +296,7 @@ def test_a_dumped_episode_is_one_line_with_every_turn_s_text_action_state_outcom
             "gen_tokens": len(tokens(TEXTS[1])),
             "think_tokens": len("Close the gripper."),
             "think_capped": False,
+            "loop_tokens": 0,
             "action": GRASP,
             "parse_failure": None,
             "outcome": "done",
@@ -486,3 +488,27 @@ def test_a_session_played_again_after_a_resume_is_dumped_again_both_ends_in_orde
     assert (first["uid"], first["session_id"]) == (again["uid"], again["session_id"])
     assert first["episode_uid"] != again["episode_uid"]
     assert datetime.datetime.fromisoformat(first["ended_at"]) < datetime.datetime.fromisoformat(again["ended_at"])
+
+
+def test_a_looping_turn_s_span_reaches_the_trainer_the_tracker_the_dump_and_the_turn_log(monkeypatch, tmp_path):
+    # the second turn repeats " pinch" before its action: a loop of period 6 (a token per character), from the second
+    # " pinch" to the last, its answer none of it
+    looping = "Close the gripper" + " pinch" * 400 + ".</think>\n```json\n" + json.dumps(GRASP) + "\n```"
+    harness = DumpHarness(monkeypatch, tmp_path, 1.0, ReachingTool(succeeds=True), [TEXTS[0], looping])
+    monkeypatch.delenv("PEAR_LOG_TURNS")
+    monkeypatch.setenv("PEAR_LOG_DIR", str(tmp_path))
+
+    [episode] = harness.run()
+
+    first_n, onset, end = (
+        len(tokens(TEXTS[0])),
+        len("Close the gripper pinch"),
+        len("Close the gripper" + " pinch" * 400),
+    )
+    loop_tokens = end - onset
+    assert harness.output.extra_fields["loop_spans"] == [[first_n + onset, first_n + end]]
+    [report] = harness.reports
+    assert (report["success"], report["loop_turns"], report["loop_tokens"]) == (True, 1, loop_tokens)
+    assert [turn["loop_tokens"] for turn in episode["turns"]] == [0, loop_tokens]
+    with open(tmp_path / f"turns_{host_pid()}.jsonl") as turn_log:
+        assert [json.loads(line)["loop"] for line in turn_log] == [False, True]

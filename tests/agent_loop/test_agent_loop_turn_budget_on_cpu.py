@@ -39,6 +39,7 @@ class TurnHarness:
         self.loop.response_budget, self.loop.think_cap = RESPONSE_LENGTH, None  # no cap on a turn's thinking
         self.loop.end_reason = None
         self.loop.episode, self.loop.seen_state, self.loop.turns, self.loop.turn_coords = Episode({}), None, [], []
+        self.loop.loop_spans = []
         self.loop.think_end_id = THINK_END_ID
         self.loop.tokenizer = types.SimpleNamespace(decode=lambda token_ids: "x" * len(token_ids))
         self.loop.tool_parser = types.SimpleNamespace(THINK_END="</think>")

@@ -299,6 +299,7 @@ def _built_trainer(
     trainer.trainer_mode = "separate_async"
     trainer.config = OmegaConf.create(
         {
+            "repetition_penalty": 0.0,
             "algorithm": {"filter_groups": {"enable": False}},
             "actor_rollout_ref": {"rollout": {"n": 8, "multi_turn": {"tool_config_path": tool_config_path}}},
             "trainer": {

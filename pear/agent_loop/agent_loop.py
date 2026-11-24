@@ -16,6 +16,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 
 from pear.agent_loop.episode import EndReason, Episode
 from pear.agent_loop.protocol import InvalidAction
+from pear.agent_loop.repetition import loop_spans
 from pear.agent_loop.tool_parser import NoToolCall
 from pear.monitor.behavior import is_one_arm, move, turn_coords
 from pear.monitor.progress_tracker import ProgressTracker
@@ -79,6 +80,9 @@ class PearAgentLoop(ToolAgentLoop):
         # the episode is dumped)
         self.turns: list[dict[str, Any]] = []
         self.turn_coords: list[int] = []  # the pixel coordinates in each turn's thinking (pear.monitor.behavior)
+        # the response's tokens of each loop of the turns, from its onset to its end, as [start, end) positions in the
+        # response (pear.agent_loop.repetition), whose first ones the trainer's repetition penalty takes
+        self.loop_spans: list[list[int]] = []
         # the content of each observation the model read, its user turns' in order (the initial one first): turn k
         # answered the k-th; the frames file's (references to the conversation's own blocks, no copies of the frames)
         self.observations: list[list[dict[str, Any]]] = []
@@ -122,7 +126,7 @@ class PearAgentLoop(ToolAgentLoop):
         # start: the step's rollout/invalid_starts counts the groups
         for restart in range(self.MAX_RESTARTS + 1):
             self.episode, self.end_reason = Episode(json.loads(kwargs["extra_info"]["env"])), None
-            self.turns, self.turn_coords = [], []
+            self.turns, self.turn_coords, self.loop_spans = [], [], []
             try:
                 output = await super().run(sampling_params, **kwargs)
                 break
@@ -167,6 +171,9 @@ class PearAgentLoop(ToolAgentLoop):
             "generated": [turn["gen_tokens"] for turn in self.turns],
             "thinking": [turn["think_tokens"] for turn in self.turns],
         }
+        # the loops' spans in the response, each from its onset to its end, which the trainer's repetition penalty
+        # takes (PearTrainerMixin._penalize_loops)
+        output.extra_fields["loop_spans"] = self.loop_spans
 
         # the episode's end on this host's clock, with its zone: a resumed run plays again the sessions that ended after
         # its checkpoint, whose two episodes it tells apart and orders
@@ -220,10 +227,11 @@ class PearAgentLoop(ToolAgentLoop):
         }
         logger.warning("EPISODE_END %s", record)
         if not validation:  # to the tracker of the launch, which runs in the run's directory
-            # with what the grounding, movement and thinking-cap metrics read of the episode (pear.monitor.behavior),
-            # which the log line leaves out: the actions the environment carried out are the turns' with an action and
-            # no parse failure (an action that is none of the schema's has one), a family of one arm's alone; the
-            # capped turns those whose thinking THINK_CLOSE closed
+            # with what the grounding, movement, thinking-cap and repetition metrics read of the episode
+            # (pear.monitor.behavior), which the log line leaves out: the actions the environment carried out are the
+            # turns' with an action and no parse failure (an action that is none of the schema's has one), a family of
+            # one arm's alone; the capped turns those whose thinking THINK_CLOSE closed; the looping turns and the
+            # generated tokens of their loops
             moves = []
             if is_one_arm(self.tool.env_class.SCHEMA):
                 moves = [
@@ -232,9 +240,17 @@ class PearAgentLoop(ToolAgentLoop):
                     if turn["action"] is not None and turn["parse_failure"] is None
                 ]
             capped_turns = sum(turn["think_capped"] for turn in self.turns)
+            loop_turns = sum(turn["loop_tokens"] > 0 for turn in self.turns)
             ProgressTracker.report_trajectory(
                 self.config.run_dir,
-                {**record, "turn_coords": self.turn_coords, "moves": moves, "capped_turns": capped_turns},
+                {
+                    **record,
+                    "turn_coords": self.turn_coords,
+                    "moves": moves,
+                    "capped_turns": capped_turns,
+                    "loop_turns": loop_turns,
+                    "loop_tokens": sum(turn["loop_tokens"] for turn in self.turns),
+                },
             )
 
         if self.dumps_group(kwargs["uid"], validation, float(self.config.trajectory_dump.group_fraction)):
@@ -440,10 +456,18 @@ class PearAgentLoop(ToolAgentLoop):
         # the turn's text, which the turn log writes and whose thinking's pixel coordinates the grounding metrics count
         text = await self.loop.run_in_executor(None, self.tokenizer.decode, agent_data.response_ids)
         self.turn_coords.append(turn_coords(text, self.tool_parser.THINK_END))
-        self._log_turn(text, think_capped)
         token_ids = np.asarray(agent_data.response_ids, dtype=np.int32)
         # the turn's tokens the model generated, by the mask of the response's last ones: THINK_CLOSE is none of them
-        generated = np.asarray(agent_data.response_mask[len(agent_data.response_mask) - len(token_ids) :]) == 1
+        turn_start = len(agent_data.response_mask) - len(token_ids)  # the turn's first position in the response
+        generated = np.asarray(agent_data.response_mask[turn_start:]) == 1
+        # the loops in them (thinking and answer): each from the first token of its repeats to its last, in the
+        # response's positions; a repetition penalty takes the first LOOP_PENALTY_TOKENS generated tokens of each, none
+        # of the turn's recovery and action after them
+        spans = await self.loop.run_in_executor(None, loop_spans, token_ids[generated])
+        positions = turn_start + np.flatnonzero(generated)  # of the generated tokens, in the response
+        self.loop_spans += [[int(positions[start]), int(positions[end - 1]) + 1] for start, end in spans]
+        loop_tokens = sum(end - start for start, end in spans)
+        self._log_turn(text, think_capped, loop_tokens > 0)
         # the turn's thinking: its generated tokens before the last </think>, after which the parser reads the answer;
         # all of them for a turn that never closed it (as one the budget cut); none in a family that does not think
         if self.think_end_id is None:
@@ -462,6 +486,7 @@ class PearAgentLoop(ToolAgentLoop):
                 "gen_tokens": int(generated.sum()),
                 "think_tokens": think_tokens,
                 "think_capped": think_capped,
+                "loop_tokens": loop_tokens,  # 0: no loop
                 "action": None,
                 "parse_failure": None,
                 "outcome": None,
@@ -533,10 +558,11 @@ class PearAgentLoop(ToolAgentLoop):
         # verl's are those of the tools the row selects (extra_info.tool_selection): a prompt of PEAR's renders none
         return []
 
-    def _log_turn(self, text: str, think_capped: bool) -> None:
+    def _log_turn(self, text: str, think_capped: bool, loop: bool) -> None:
         """Writes the turn the model just generated, its ``text``, as one JSON line in
-        $PEAR_LOG_DIR/turns_<host>-<pid>.jsonl: the episode's uid, env class, task and env args, the turn, the text
-        and whether THINK_CLOSE closed its thinking (``think_capped``: the text has THINK_CLOSE)."""
+        $PEAR_LOG_DIR/turns_<host>-<pid>.jsonl: the episode's uid, env class, task and env args, the turn, the text,
+        whether THINK_CLOSE closed its thinking (``think_capped``: the text has THINK_CLOSE) and whether it loops
+        (``loop``: pear.agent_loop.repetition)."""
         # the reasoning can be read while the episodes run; the val dump has it only at the end of a validation
         if os.environ.get("PEAR_LOG_TURNS") == "0":  # PEAR_LOG_TURNS='0' in the workers' environment turns it off
             return
@@ -551,6 +577,7 @@ class PearAgentLoop(ToolAgentLoop):
                 "turn": self.episode.num_chunks,
                 "text": text,
                 "think_capped": think_capped,
+                "loop": loop,
             }
             append_line(os.path.join(os.environ["PEAR_LOG_DIR"], f"turns_{host_pid()}.jsonl"), json.dumps(record))
         except Exception as exc:

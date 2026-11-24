@@ -44,7 +44,7 @@ class RolloutWindows:
 
     def add(self, record: dict[str, Any]) -> None:
         """An episode that ended in the open window: its EPISODE_END record (env_class included) with its turn_coords,
-        moves and capped_turns (pear.monitor.behavior)."""
+        moves, capped_turns, loop_turns and loop_tokens (pear.monitor.behavior)."""
         self.behavior.add(record)  # first: one it refuses leaves the window as it was
         self.window.append({key: record[key] for key in self.RECORD_KEYS})
 
@@ -126,10 +126,10 @@ def window_stats(
     records (a backfill of a run's train.log).
 
     ``records`` are the launch's EPISODE_END records in the order the episodes ended, up to the window's end, each with
-    its env_class and the episode's ``turn_coords``, ``moves`` and ``capped_turns`` (pear.monitor.behavior: a backfill
-    builds them from the run's sim logs, the turn log's and the call log's lines of the record's episode_uid), and the
-    window is ``records[window_start:]``: consecutive windows count every episode once, each whole in the window where
-    it ended.
+    its env_class and the episode's ``turn_coords``, ``moves``, ``capped_turns``, ``loop_turns`` and ``loop_tokens``
+    (pear.monitor.behavior: a backfill builds them from the run's sim logs, the turn log's and the call log's lines of
+    the record's episode_uid), and the window is ``records[window_start:]``: consecutive windows count every episode
+    once, each whole in the window where it ended.
     ``prior_outcomes`` holds, by uid, the successes of the sessions that the prompt groups the launch restored from its
     checkpoint had stored (the trainer's RESTORED_OUTCOMES line; ``{}`` for a launch that restored none).
     ``env_classes`` are the EnvClassSpec.of each env class of the run's tool config.

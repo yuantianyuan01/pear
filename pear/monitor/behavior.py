@@ -10,15 +10,17 @@ from typing import Any
 
 import numpy as np
 
-# What the rollout/grounding/*, rollout/move/* and rollout/think_cap/* metrics read of an episode, and their sums over a
-# window of episodes (BehaviorWindow, which RolloutWindows keeps). The agent loop records an episode's as it ends
-# (PearAgentLoop.run): its env class's name (env_class), the pixel coordinates in each assistant turn's thinking
-# (turn_coords), each action the environment carried out, in a family of one arm (move), and its turns whose thinking
-# reached its tool's cap and was closed for it (capped_turns: PearAgentLoop.THINK_CLOSE). A backfill from a run's sim
-# logs builds the same: turn_coords(line["text"], "</think>") of each turns_*.jsonl line of the episode in turn order,
-# move(line["action"], line["executed"], line["outcome"]) of each actions_*.jsonl line of it with an action (the opening
-# call has none), the sum of the episode's turns_*.jsonl lines' think_capped, and the EnvClassSpec of each env class of
-# the run's tool config.
+# What the rollout/grounding/*, rollout/move/*, rollout/think_cap/* and rollout/repetition/* metrics read of an episode,
+# and their sums over a window of episodes (BehaviorWindow, which RolloutWindows keeps). The agent loop records an
+# episode's as it ends (PearAgentLoop.run): its env class's name (env_class), the pixel coordinates in each assistant
+# turn's thinking (turn_coords), each action the environment carried out, in a family of one arm (move), its turns whose
+# thinking reached its tool's cap and was closed for it (capped_turns: PearAgentLoop.THINK_CLOSE), and its turns that
+# loop with the generated tokens of their loops, each from its onset to its end (loop_turns, loop_tokens:
+# pear.agent_loop.repetition). A backfill from a run's sim logs builds the same: turn_coords(line["text"], "</think>")
+# of each turns_*.jsonl line of the episode in turn order, move(line["action"], line["executed"], line["outcome"]) of
+# each actions_*.jsonl line of it with an action (the opening call has none), the sums of the episode's turns_*.jsonl
+# lines' think_capped and loop (its loop_tokens from loop_spans of a line's text re-encoded), and the EnvClassSpec of
+# each env class of the run's tool config.
 #
 # The keys, over a window's episodes (BehaviorWindow.metrics):
 #   rollout/grounding/*                every env class's turns: coord_turn_frac (the share of the turns with a pixel
@@ -38,11 +40,15 @@ import numpy as np
 #   rollout/think_cap/by_env/<class>/  each env class of the run's tool config: capped_turn_frac (the share of its turns
 #                                      whose thinking was closed at its tool's cap) and capped_episodes (its episodes
 #                                      with one such turn or more), both at 0 for an env class whose tool has no cap
+#   rollout/repetition/by_env/<class>/ each env class of the run's tool config: loop_episodes (its episodes with a
+#                                      looping turn or more), loop_turns and loop_tokens (the generated tokens of the
+#                                      loops, each from its onset to its end; a repetition penalty takes the first
+#                                      LOOP_PENALTY_TOKENS of each: pear.agent_loop.repetition)
 # The env classes come from the run's tool config, whatever ended in the window: a class's counts (turns, actions,
-# capped_episodes) are always there, at 0 when none of its turns or actions are in the window, and a ratio is left out
-# without its turns or actions (the first or the later turns, the successes' or the failures'), never at a stand-in
-# value. An action no controller ran (outcome None: the episode's native steps were spent before it) counts in every
-# move ratio but has no outcome key.
+# capped_episodes, loop_*) are always there, at 0 when none of its turns or actions are in the window, and a ratio is
+# left out without its turns or actions (the first or the later turns, the successes' or the failures'), never at a
+# stand-in value. An action no controller ran (outcome None: the episode's native steps were spent before it) counts in
+# every move ratio but has no outcome key.
 #
 # In a run of several families the keys over every env class are mixes of the families' turns and actions, weighted by
 # each family's share of them in the window, and so move when that share moves while no family's behavior does: a family
@@ -130,12 +136,12 @@ class EnvClassSpec:
 
 
 class BehaviorWindow:
-    """The grounding, the movement and the capped thinking of a window's episodes of a run's ``env_classes``, summed per
-    env class as each ends from its record's ``env_class``, ``success``, ``turn_coords``, ``moves`` and
-    ``capped_turns``: counts, and the translations of the actions (for their median and p90), whatever the episodes'
-    length; an episode's class is "success" (the environment's) or "failure" (every other end). An episode of no env
-    class of the run, actions of a two-arm one, an outcome its env class does not name or more capped turns than turns
-    raise, the window as it was."""
+    """The grounding, the movement, the capped thinking and the loops of a window's episodes of a run's
+    ``env_classes``, summed per env class as each ends from its record's ``env_class``, ``success``, ``turn_coords``,
+    ``moves``, ``capped_turns``, ``loop_turns`` and ``loop_tokens``: counts, and the translations of the actions (for
+    their median and p90), whatever the episodes' length; an episode's class is "success" (the environment's) or
+    "failure" (every other end). An episode of no env class of the run, actions of a two-arm one, an outcome its env
+    class does not name, or more capped or looping turns than turns raise, the window as it was."""
 
     CLASSES = ("success", "failure")
     # the shares of the actions' translations, by their bins in cm: [low, high)
@@ -171,6 +177,10 @@ class BehaviorWindow:
         # by env class: the turns whose thinking was closed at the cap, and the episodes with one such turn or more
         self.capped_turn_n: collections.Counter[str] = collections.Counter()
         self.capped_episode_n: collections.Counter[str] = collections.Counter()
+        # by env class: the looping turns, the episodes with one or more, and the tokens of their loops
+        self.loop_turn_n: collections.Counter[str] = collections.Counter()
+        self.loop_episode_n: collections.Counter[str] = collections.Counter()
+        self.loop_token_n: collections.Counter[str] = collections.Counter()
 
     def add(self, record: dict[str, Any]) -> None:
         """An episode that ended in the window."""
@@ -183,9 +193,14 @@ class BehaviorWindow:
         unnamed = {action["outcome"] for action in moves} - {None, *spec.outcomes}
         if unnamed:
             raise ValueError(f"an action of {name} ended by {sorted(unnamed)}, none of its OUTCOMES {spec.outcomes}")
-        capped_turns = record["capped_turns"]
+        capped_turns, loop_turns = record["capped_turns"], record["loop_turns"]
         if not 0 <= capped_turns <= len(record["turn_coords"]):
             raise ValueError(f"an episode of {name} has {capped_turns} capped turns of {len(record['turn_coords'])}")
+        if not 0 <= loop_turns <= len(record["turn_coords"]) or (loop_turns > 0) != (record["loop_tokens"] > 0):
+            raise ValueError(
+                f"an episode of {name} has {loop_turns} looping turns of {len(record['turn_coords'])} with "
+                f"{record['loop_tokens']} loop tokens"
+            )
 
         cls = "success" if record["success"] else "failure"
         for index, coords in enumerate(record["turn_coords"]):
@@ -199,10 +214,13 @@ class BehaviorWindow:
             self.outcome_n[name, action["outcome"]] += 1
         self.capped_turn_n[name] += capped_turns
         self.capped_episode_n[name] += capped_turns > 0
+        self.loop_turn_n[name] += loop_turns
+        self.loop_episode_n[name] += loop_turns > 0
+        self.loop_token_n[name] += record["loop_tokens"]
 
     def metrics(self) -> dict[str, float]:
-        """The window's rollout/grounding/*, rollout/move/* and rollout/think_cap/* metrics under their logged keys:
-        those over every env class (one-arm ones for the moves), then each env class's (by_env)."""
+        """The window's rollout/grounding/*, rollout/move/*, rollout/think_cap/* and rollout/repetition/* metrics under
+        their logged keys: those over every env class (one-arm ones for the moves), then each env class's (by_env)."""
         names = list(self.env_classes)
         one_arm_names = [name for name in names if self.env_classes[name].one_arm]
         # in a run of several one-arm env classes, the outcomes of each over all of their actions
@@ -221,6 +239,10 @@ class BehaviorWindow:
             metrics[f"{prefix}capped_episodes"] = self.capped_episode_n[name]
             if turn_n:
                 metrics[f"{prefix}capped_turn_frac"] = self.capped_turn_n[name] / turn_n
+            prefix = f"rollout/repetition/by_env/{name}/"
+            metrics[f"{prefix}loop_episodes"] = self.loop_episode_n[name]
+            metrics[f"{prefix}loop_turns"] = self.loop_turn_n[name]
+            metrics[f"{prefix}loop_tokens"] = self.loop_token_n[name]
         for name in one_arm_names:
             prefix = f"rollout/move/by_env/{name}/"
             metrics[f"{prefix}actions"] = sum(len(self.translations[name, cls]) for cls in self.CLASSES)

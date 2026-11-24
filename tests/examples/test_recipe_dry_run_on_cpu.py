@@ -357,3 +357,16 @@ def test_stage_1_gives_the_length_bonus_when_asked_and_none_by_default(tmp_path,
 def test_stage_1_refuses_a_length_bonus_other_than_a_number_from_0_to_half(tmp_path, length_bonus):
     with pytest.raises(RuntimeError, match=f"LENGTH_BONUS={length_bonus}: a number from 0 to 0.5"):
         RecipeDryRun(REPO, tmp_path).run(STAGE_1, "b200_colocated", {"LENGTH_BONUS": length_bonus})
+
+
+@pytest.mark.parametrize("variables, penalty", [({}, 0), ({"REPETITION_PENALTY": "1.0"}, 1.0)])
+def test_stage_1_gives_the_repetition_penalty_when_asked_and_none_by_default(tmp_path, variables, penalty):
+    launch = RecipeDryRun(REPO, tmp_path).run(STAGE_1, "b200_colocated", variables)
+
+    assert ComposedConfig(launch.composed_config).value("repetition_penalty") == penalty
+
+
+@pytest.mark.parametrize("penalty", ["-1", "1e-1", "a"])
+def test_stage_1_refuses_a_repetition_penalty_other_than_a_number_of_0_or_more(tmp_path, penalty):
+    with pytest.raises(RuntimeError, match=f"REPETITION_PENALTY={penalty}: a number, 0 or more"):
+        RecipeDryRun(REPO, tmp_path).run(STAGE_1, "b200_colocated", {"REPETITION_PENALTY": penalty})

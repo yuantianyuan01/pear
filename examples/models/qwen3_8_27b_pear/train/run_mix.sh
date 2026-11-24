@@ -43,6 +43,8 @@ VAL_BEFORE_TRAIN=${VAL_BEFORE_TRAIN:-false}
 DUMP_FRACTION=${DUMP_FRACTION:-0.1}
 # λ of the length bonus of a group's successful episodes (run_stage1.sh): a number from 0 (off) to 0.5
 LENGTH_BONUS=${LENGTH_BONUS:-0.2}
+# a of the repetition penalty of looping turns (run_stage1.sh): a number, 0: off
+REPETITION_PENALTY=${REPETITION_PENALTY:-0}
 # every episode's camera frames as the model saw them turn by turn, one file per episode in
 # RUN/frames/<UTC hour>/<episode uid>.zip; false: none
 SAVE_FRAMES=${SAVE_FRAMES:-true}
@@ -80,6 +82,10 @@ source "$ROOT/examples/models/qwen3_8_27b_pear/qwen3_8_27b.sh"
 if ! [[ $LENGTH_BONUS =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] ||
   ! awk -v bonus="$LENGTH_BONUS" 'BEGIN { exit !(bonus <= 0.5) }'; then
   echo "LENGTH_BONUS=$LENGTH_BONUS: a number from 0 to 0.5"
+  exit 1
+fi
+if ! [[ $REPETITION_PENALTY =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]]; then
+  echo "REPETITION_PENALTY=$REPETITION_PENALTY: a number, 0 or more"
   exit 1
 fi
 case "$FREEZE_VISION" in
@@ -169,6 +175,7 @@ TRAINER_ARGS=(
   trainer.val_before_train="$VAL_BEFORE_TRAIN"
   trajectory_dump.group_fraction="$DUMP_FRACTION"
   length_bonus="$LENGTH_BONUS"
+  repetition_penalty="$REPETITION_PENALTY"
   episode_frames.save="$SAVE_FRAMES"
   trainer.total_training_steps="$STEPS"
   trainer.total_epochs="$EPOCHS"

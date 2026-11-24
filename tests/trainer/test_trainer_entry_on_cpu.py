@@ -112,6 +112,7 @@ TRAINING_OVERRIDES = [
     "algorithm.rollout_correction.loss_type=reinforce",
     "algorithm.rollout_correction.score_centering=True",
     "+length_bonus=0.0",
+    "+repetition_penalty=0.0",
     "+task_sampling.enable=False",
     "+task_sampling.env_classes=[]",
     "+task_sampling.epsilon=0.15",

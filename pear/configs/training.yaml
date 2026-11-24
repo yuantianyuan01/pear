@@ -32,6 +32,14 @@ algorithm:
 # length differences into full advantages). Shaped once per trained group, before its advantages
 # (PearTrainerMixin._shape_scores); no validation episode is. 0: off, the rewards are the successes; at most 0.5
 length_bonus: 0.0
+# a of the repetition penalty: the first 1024 tokens of each loop of a turn, from its onset
+# (pear.agent_loop.repetition, LOOP_PENALTY_TOKENS), get the advantage -a; the episode's other tokens keep GRPO's, a
+# loop's later tokens and a turn's recovery and action after its loop too; the reward, the DAPO filter's judgement,
+# every success metric and the task sampler's counts stay the episode's success. A looping episode of a group the DAPO
+# filter evicts (all failures or all successes) still trains on its loops' first tokens alone, in the room of fewer
+# groups of the next batch, with its other tokens out of the loss (PearTrainerMixin._penalize_loops,
+# PearReplayBuffer.keep_loops). rollout/repetition/* counts the loops (on or off). 0: off
+repetition_penalty: 0.0
 # task-adaptive sampling (pear.trainer.task_sampler.TaskSampler): the trainer draws the training rows itself, each
 # family (a row's env class) at its share of the rows, so the episode files' mix of the families stays. An env class of
 # env_classes draws its tasks by weight: with probability epsilon a task uniformly among its tasks, otherwise by the

@@ -339,6 +339,7 @@ def _trainer(tmp_path, sampler: TaskSampler | None, resume_mode: str = "auto", w
         }
     )
     trainer.task_sampler = sampler
+    trainer.replay_buffer = SimpleNamespace()  # built in the constructor, a resume tells it the restored trajectories
     trainer.global_steps = 5
     trainer.train_dataset = [
         {"index": index, "extra_info": {"index": index}, "dummy_tensor": torch.tensor([0], dtype=torch.uint8)}
