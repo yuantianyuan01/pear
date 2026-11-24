@@ -4,8 +4,9 @@
 # Assembly-NIST-Single (assemble and disassemble) from their first reset point, plus galaxea_dojo's staged starts of
 # those without successes from it, of Appliance-Toaster (pre_serve only: its 140 s task outlasts the run's response
 # tokens) and of four other Appliance-* (pre_reclose only: galaxea_dojo's own scripted teacher gives up on nearly all of
-# their full 180 s tasks, and their 70 s pre_serve starts wait for a larger response budget), 1,206 episodes, every one
-# with the wrist camera;
+# their full 180 s tasks, and their 70 s pre_serve starts wait for a larger response budget), 1,169 episodes, every one
+# with the wrist camera (less the 37 starts galaxea_dojo fails at every open: Connector staged starts it refuses, which
+# fall back to the first reset point, and Manipulate seeds 14-15 whose layouts it cannot place);
 # ROBOT=arx: 40 of the 41 Robodojo-*, 2,000 episodes, out of the default pool: galaxea_dojo's RoboDojo physics flings
 # objects off the table under its own scripted teacher too, and its upstream removed the Robodojo-* after 5a5e438, the
 # last checkout to run them) without training

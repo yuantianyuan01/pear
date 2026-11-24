@@ -11,9 +11,51 @@
       ],
       "mode": [
         "move",
-        "rotate",
-        "offset",
-        "offset_above",
+        "rotate"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-13,16-49"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
+        "offset"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-14,16-49"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
+        "offset_above"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-13,15-49"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
         "grip_move",
         "grip_rotate"
       ],
@@ -33,8 +75,40 @@
       ],
       "mode": [
         "move",
-        "rotate",
-        "offset",
+        "offset"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-14,16-24"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_grasp",
+        "grasped",
+        "pre_place"
+      ],
+      "mode": [
+        "rotate"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-13,16-24"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_grasp",
+        "grasped",
+        "pre_place"
+      ],
+      "mode": [
         "offset_above"
       ],
       "enable_wrist_camera": [
@@ -99,9 +173,7 @@
         "Connector-RJ45-v0"
       ],
       "reset_point": [
-        "pre_grasp",
-        "pre_plugin",
-        "engaged"
+        "pre_grasp"
       ],
       "subtask": [
         "insert",
@@ -111,6 +183,54 @@
     },
     {
       "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "pre_plugin"
+      ],
+      "subtask": [
+        "extract"
+      ],
+      "seed": "0-11"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "engaged"
+      ],
+      "subtask": [
+        "insert"
+      ],
+      "seed": "0-11"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "pre_plugin"
+      ],
+      "subtask": [
+        "insert"
+      ],
+      "seed": "0-5,7-11"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "engaged"
+      ],
+      "subtask": [
+        "extract"
+      ],
+      "seed": "0-4,7-8,11"
+    },
+    {
+      "task": [
         "Connector-IO-v0"
       ],
       "reset_point": [
@@ -129,17 +249,89 @@
         "Connector-IO-v0"
       ],
       "reset_point": [
-        "pre_grasp",
-        "pre_plugin",
+        "pre_grasp"
+      ],
+      "profile": [
+        "usb_c",
+        "audio_35mm",
+        "usb_a"
+      ],
+      "seed": "0-5"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
+        "pre_plugin"
+      ],
+      "profile": [
+        "usb_c",
+        "hdmi"
+      ],
+      "seed": "0-5"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
         "engaged"
       ],
       "profile": [
         "usb_c",
         "hdmi",
-        "audio_35mm",
         "usb_a"
       ],
       "seed": "0-5"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
+        "pre_grasp"
+      ],
+      "profile": [
+        "hdmi"
+      ],
+      "seed": "0-2,4-5"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
+        "pre_plugin"
+      ],
+      "profile": [
+        "usb_a"
+      ],
+      "seed": "0-2,4-5"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
+        "pre_plugin"
+      ],
+      "profile": [
+        "audio_35mm"
+      ],
+      "seed": "0-3,5"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
+        "engaged"
+      ],
+      "profile": [
+        "audio_35mm"
+      ],
+      "seed": "0-2,5"
     },
     {
       "task": [
@@ -161,17 +353,77 @@
         "Connector-PowerPlug-v0"
       ],
       "reset_point": [
-        "pre_grasp",
+        "pre_grasp"
+      ],
+      "power_profile": [
+        "gb_2p",
+        "gb_3p",
+        "nema_5_15"
+      ],
+      "seed": "0-5"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "pre_plugin"
+      ],
+      "power_profile": [
+        "nema_5_15"
+      ],
+      "seed": "0-5"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "engaged"
+      ],
+      "power_profile": [
+        "nema_5_15"
+      ],
+      "seed": "0-5"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "pre_grasp"
+      ],
+      "power_profile": [
+        "nema_1_15"
+      ],
+      "seed": "0-2,4-5"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
         "pre_plugin",
         "engaged"
       ],
       "power_profile": [
         "gb_2p",
-        "gb_3p",
-        "nema_1_15",
-        "nema_5_15"
+        "gb_3p"
       ],
-      "seed": "0-5"
+      "seed": "0,2-5"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "pre_plugin",
+        "engaged"
+      ],
+      "power_profile": [
+        "nema_1_15"
+      ],
+      "seed": "1-4"
     },
     {
       "task": [

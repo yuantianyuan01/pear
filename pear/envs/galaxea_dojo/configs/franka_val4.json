@@ -1,0 +1,262 @@
+{
+  "env_class": "pear.envs.galaxea_dojo.env.GalaxeaDojoFrankaEnv",
+  "data_source": "task",
+  "env": [
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
+        "move",
+        "rotate",
+        "offset",
+        "offset_above",
+        "grip_move",
+        "grip_rotate"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "50-53"
+    },
+    {
+      "task": [
+        "Appliance-TableLamp-v0"
+      ],
+      "reset_point": [
+        "episode_start"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "50-53"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "subtask": [
+        "insert",
+        "extract"
+      ],
+      "seed": "50-53"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "profile": [
+        "usb_c",
+        "hdmi",
+        "audio_35mm",
+        "usb_a"
+      ],
+      "seed": "50-53"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "power_profile": [
+        "gb_2p",
+        "gb_3p",
+        "nema_1_15",
+        "nema_5_15"
+      ],
+      "seed": "50-53"
+    },
+    {
+      "task": [
+        "Assembly-NIST-Single-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "task_mode": [
+        "assemble",
+        "disassemble"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "50-53"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_grasp",
+        "grasped",
+        "pre_place"
+      ],
+      "mode": [
+        "move",
+        "rotate",
+        "offset",
+        "offset_above"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "50-51"
+    },
+    {
+      "task": [
+        "Appliance-Toaster-v0"
+      ],
+      "reset_point": [
+        "pre_serve"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "50-51"
+    },
+    {
+      "task": [
+        "Appliance-AirFryer-v0",
+        "Appliance-Microwave-v0",
+        "Appliance-Oven-v0",
+        "Appliance-RiceCooker-v0"
+      ],
+      "reset_point": [
+        "pre_reclose"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "50-51"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "pre_grasp"
+      ],
+      "subtask": [
+        "insert",
+        "extract"
+      ],
+      "seed": "50-51"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "pre_plugin"
+      ],
+      "subtask": [
+        "insert",
+        "extract"
+      ],
+      "seed": "50-51"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "engaged"
+      ],
+      "subtask": [
+        "insert"
+      ],
+      "seed": "50-51"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "engaged"
+      ],
+      "subtask": [
+        "extract"
+      ],
+      "seed": "52-53"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
+        "pre_grasp",
+        "pre_plugin",
+        "engaged"
+      ],
+      "profile": [
+        "usb_c"
+      ],
+      "seed": "50-51"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "pre_grasp"
+      ],
+      "power_profile": [
+        "gb_2p"
+      ],
+      "seed": "50-51"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "pre_plugin"
+      ],
+      "power_profile": [
+        "gb_2p"
+      ],
+      "seed": "50,52"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "engaged"
+      ],
+      "power_profile": [
+        "gb_2p"
+      ],
+      "seed": "52-53"
+    },
+    {
+      "task": [
+        "Assembly-NIST-Single-v0"
+      ],
+      "reset_point": [
+        "pre_grasp",
+        "pre_engage",
+        "near_goal"
+      ],
+      "task_mode": [
+        "assemble",
+        "disassemble"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "50-51"
+    }
+  ]
+}
