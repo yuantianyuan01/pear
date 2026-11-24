@@ -11,7 +11,7 @@ import transfer_queue as tq
 from omegaconf import OmegaConf
 
 from pear.eval import embodied
-from pear.eval.embodied import EmbodiedEvaluation, EmbodiedEvaluationTrainer
+from pear.eval.embodied import EmbodiedEvaluation, EmbodiedEvaluationTrainer, EvaluationReplayBuffer
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.trainer.replay_buffer import PearReplayBuffer
 from repository import REPO
@@ -38,12 +38,17 @@ class RecordingTrainer(EmbodiedEvaluationTrainer):
                     "raw_prompt": np.array([[]], dtype=object),
                     "dummy_tensor": torch.zeros(1, 1, dtype=torch.uint8),
                     "index": np.array([i]),
-                    "extra_info": np.array([{"index": i, "tool_selection": tool_selection}], dtype=object),
+                    "data_source": np.array([f"suite_{i}"], dtype=object),
+                    "extra_info": np.array(
+                        [{"index": i, "tool_selection": tool_selection, "env": json.dumps({"task_id": i})}],
+                        dtype=object,
+                    ),
                 }
                 for i in range(rows)
             ]
         )
         self.next_episode = None
+        self.episode_rows = {}
         self.submitted = []
 
     def _submit_batch_to_rollout(self, batch) -> int:
@@ -130,9 +135,9 @@ class EvaluationEnded(Exception):
     """An evaluation's end before its last episode, as when its job is cancelled."""
 
 
-class WatchedReplayBuffer(PearReplayBuffer):
-    """PEAR's replay buffer over the transfer queue, which notes at every sample what the evaluation's two files hold
-    by then, and can end the evaluation at a sample."""
+class WatchedReplayBuffer(EvaluationReplayBuffer):
+    """The evaluation's replay buffer over the transfer queue, which notes at every sample what the evaluation's two
+    files hold by then, and can end the evaluation at a sample."""
 
     def __init__(self, output_dir: Path, end_at_sample: int | None = None) -> None:
         super().__init__(
@@ -167,11 +172,16 @@ class QueueEvaluation(SpellingTrainer):
     def __init__(self, output_dir: Path, episode_n: int, replay_buffer: PearReplayBuffer) -> None:
         super().__init__()
         self.config = OmegaConf.create(
-            {"run_dir": str(output_dir), "trainer": {"validation_data_dir": str(output_dir)}}
+            {
+                "run_dir": str(output_dir),
+                "trainer": {"validation_data_dir": str(output_dir)},
+                "actor_rollout_ref": {"rollout": {"n": 1}},
+            }
         )
         self.train_dataset = range(episode_n)
         self.train_dataloader = []
         self.replay_buffer = replay_buffer
+        self.episode_rows = {}
         # as the evaluation's runner claims it, here of no env class: no training episode ends in an evaluation
         self.progress_tracker = ProgressTracker.claim(str(output_dir), 1, [])
 
@@ -264,6 +274,8 @@ def test_the_refill_submits_every_episode_once():
 
     uids = [uid for batch in trainer.submitted for uid in list(batch["uid"])]
     assert len(uids) == 3 and len(set(uids)) == 3
+    # each row's data source and env arguments by its uid, which a refused start's record carries
+    assert sorted(trainer.episode_rows.values()) == [(f"suite_{i}", {"task_id": i}) for i in range(3)]
 
 
 def test_an_episode_whose_tool_has_no_room_waits_for_the_next_refill():
@@ -306,7 +318,18 @@ def test_the_records_hold_each_episode_and_the_summary_their_scores_by_data_sour
         "episodes": 3,
         "score": 2 / 3,
         "by_data_source": {"suite_a": {"episodes": 2, "score": 0.5}, "suite_b": {"episodes": 1, "score": 1.0}},
+        "refused": 0,
+        "refused_by_data_source": {},
     }
+    # a refused start's sessions: apart from the episodes and their scores
+    refused = {"step": STEP, "uid": "d", "data_source": "suite_b", "refused": True, "env": {"seed": 50}}
+    summary = EmbodiedEvaluationTrainer.summarize(STEP, [*records, refused, refused])
+    assert (summary["episodes"], summary["score"], summary["by_data_source"]["suite_b"]) == (
+        3,
+        2 / 3,
+        {"episodes": 1, "score": 1.0},
+    )
+    assert (summary["refused"], summary["refused_by_data_source"]) == (2, {"suite_b": 2})
     assert EmbodiedEvaluationTrainer.to_json(np.array([1, 2])) == [1, 2]
 
 
@@ -362,7 +385,7 @@ def test_a_fault_the_rollout_reported_ends_the_evaluation_at_its_wait_for_an_epi
         evaluation.config,
         {"actor_rollout_ref": {"rollout": {"n": 1}}, "trainer": {"v1": {"sampler": {"max_inflight_sessions": None}}}},
     )
-    evaluation.replay_buffer = PearReplayBuffer(
+    evaluation.replay_buffer = EvaluationReplayBuffer(
         **evaluation._replay_buffer_kwargs(
             {
                 "trainer_mode": "colocate_async",
@@ -377,5 +400,55 @@ def test_a_fault_the_rollout_reported_ends_the_evaluation_at_its_wait_for_an_epi
     ProgressTracker.report_fault(str(tmp_path), "a rollout server is dead")
 
     with pytest.raises(RuntimeError, match="ends the run: a rollout server is dead"):
+        evaluation.fit(agent_loop_manager=None)
+    assert not (tmp_path / f"eval_{STEP}_summary.json").exists()
+
+
+def test_the_evaluation_builds_its_own_replay_buffer_and_refuses_a_custom_sampler():
+    trainer = SpellingTrainer()
+
+    assert trainer._replay_buffer_class(PearReplayBuffer) is EvaluationReplayBuffer
+    with pytest.raises(ValueError, match="custom_sampler is not supported"):
+        trainer._replay_buffer_class(type("CustomSampler", (), {}))
+
+
+def failed_group(env: dict) -> str:
+    """A group that failed with no trajectory stored, as AgentLoopWorkerTQ leaves it in the train partition once
+    every session of it failed (all of them refused by their env, or not): its uid."""
+    uid = uuid.uuid4().hex
+    tq.kv_put(key=uid, partition_id=TRAIN_PARTITION, tag={"is_prompt": True, "status": "failure", "global_steps": STEP})
+    return uid
+
+
+def test_a_start_its_env_refused_is_recorded_as_refused_and_the_evaluation_ends(tq_init, tmp_path):
+    # training's replay buffer evicts a failed group for a replacement, which the evaluation's one pass never submits:
+    # it waited for the group without end. Its buffer hands the group over, refused as its sessions reported
+    episodes = EndedEpisodes(2)
+    evaluation = QueueEvaluation(tmp_path, episode_n=3, replay_buffer=WatchedReplayBuffer(tmp_path))
+    env = {"task": "Connector-RJ45-v0", "reset_point": "engaged", "seed": 50}
+    uid = failed_group(env)
+    evaluation.episode_rows[uid] = ("Connector-RJ45-v0", env)
+    ProgressTracker.report_invalid_start(str(tmp_path), uid)
+
+    evaluation.fit(agent_loop_manager=None)
+
+    records = [json.loads(line) for line in (tmp_path / f"eval_{STEP}.jsonl").read_text().splitlines()]
+    refused = [record for record in records if "refused" in record]
+    assert refused == [{"step": STEP, "uid": uid, "data_source": "Connector-RJ45-v0", "refused": True, "env": env}]
+    assert {record["uid"]: record for record in records if "refused" not in record} == episodes.records
+    summary = json.loads((tmp_path / f"eval_{STEP}_summary.json").read_text())
+    assert summary == EmbodiedEvaluationTrainer.summarize(STEP, records)
+    assert (summary["episodes"], summary["refused"]) == (2, 1)
+
+
+def test_a_group_that_failed_for_another_reason_ends_the_evaluation(tq_init, tmp_path, monkeypatch):
+    # no refused start reported for it: its sessions failed otherwise, which the evaluation does not hide
+    monkeypatch.setattr(EmbodiedEvaluationTrainer, "REFUSAL_REPORT_WAIT_S", 0.2)
+    monkeypatch.setattr(EmbodiedEvaluationTrainer, "REFUSAL_POLL_S", 0.05)
+    evaluation = QueueEvaluation(tmp_path, episode_n=1, replay_buffer=WatchedReplayBuffer(tmp_path))
+    uid = failed_group({"task": "Manipulate-v0", "seed": 50})
+    evaluation.episode_rows[uid] = ("Manipulate-v0", {"task": "Manipulate-v0", "seed": 50})
+
+    with pytest.raises(RuntimeError, match=f"the group {uid} of .*Manipulate-v0.* failed"):
         evaluation.fit(agent_loop_manager=None)
     assert not (tmp_path / f"eval_{STEP}_summary.json").exists()

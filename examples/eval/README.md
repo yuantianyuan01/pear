@@ -51,6 +51,34 @@ upstream 357b8f5 with the wrist camera and the Connector and NIST instructions o
 its own link_assets.sh linked) and `GALAXEA_DOJO_PYTHON` (the Python of its Isaac Lab 3.0 and Newton).
 
 The records and the summary land in `$RUN/val_dumps/eval_<step>.jsonl` and `$RUN/val_dumps/eval_<step>_summary.json`.
+A session whose start its env refused (InvalidStart) is a record of its own, `refused` set with the start's data source
+and env arguments and no episode: outside the scores, and counted apart in the summary (`refused`,
+`refused_by_data_source`). A group that failed otherwise ends the evaluation.
+
+### The mix's checkpoints
+
+A checkpoint of the LIBERO + galaxea_dojo mix (`examples/models/qwen3_8_27b_pear/train/run_mix.sh`, which validates
+nothing in the run) is evaluated on its held-out starts under the mix's own conditions: `eval_galaxea_dojo.sh` with the
+mix's tool config (LIBERO's response budget, galaxea_dojo's cap on a turn's thinking), LIBERO's worker variables, both
+families' held-out files, training's top_p and budget, and every episode dumped:
+
+```bash
+ROLLOUT_NNODES=1 SIM_NNODES=1 SIM_GPUS_PER_NODE=8 SESSIONS_PER_REPLICA=32 N=4 MAX_RESPONSE=160000 \
+  EPISODES=pear/envs/libero/configs/libero_gso_heldout_stateful.json,pear/envs/galaxea_dojo/configs/franka_val.json,pear/envs/galaxea_dojo/configs/franka_val.json \
+  MODEL=<model dir> EVAL_STEP=<step> RUN=<run dir> bash examples/eval/eval_galaxea_dojo.sh \
+  actor_rollout_ref.rollout.top_p=1.0 \
+  actor_rollout_ref.rollout.multi_turn.tool_config_path=examples/models/qwen3_8_27b_pear/train/libero_galaxea_dojo_tool_config.yaml \
+  +ray_kwargs.ray_init.runtime_env.env_vars.LIBERO_CONFIG_PATH=$WORK_DIR/envs/libero/etc/libero \
+  +ray_kwargs.ray_init.runtime_env.env_vars.LIBERO_PYTHON=$WORK_DIR/envs/libero/bin/python \
+  +ray_kwargs.ray_init.runtime_env.env_vars.LIBERO_MESA_DIR=$WORK_DIR/envs/mesa \
+  trajectory_dump.group_fraction=1.0
+```
+
+galaxea_dojo's file is listed twice, 8 episodes a start at `N=4`; a start its env refuses is recorded as refused, and
+the evaluation ends by itself. `analyze_mix_eval.py <run dir> [<run dir> ...]` reports each run's success rates with
+Wilson 95% intervals (LIBERO's by suite, galaxea_dojo's by family and by start), its budget and parse ends, its capped
+turns and, apart from all of them, its refused starts; and the paired difference of each later run from the first,
+start by start, with a stratified permutation test.
 
 ## General Benchmarks
 

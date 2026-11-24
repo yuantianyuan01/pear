@@ -145,6 +145,10 @@ class ProgressTracker:
     def report_invalid_start_of(self, uid: str) -> None:
         self.windows.add_invalid_start(uid)
 
+    def start_refused(self, uid: str) -> bool:
+        """Whether a session of the prompt group ``uid`` reported its start refused (InvalidStart)."""
+        return uid in self.windows.invalid_start_uids
+
     def record_fault(self, message: str) -> None:
         if self.fault is None:  # the first: the others are of the same broken contract, or of its consequences
             self.fault = message
