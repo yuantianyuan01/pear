@@ -23,6 +23,10 @@ class GalaxeaDojoProcesses:
     PROCESSES_PER_MPS_DAEMON = 32  # a daemon's MPS server takes 48 client contexts, and a process opens one
     WARP_CACHE_DIR_NAME = "warp"  # the server's Warp kernel cache (WARP_CACHE_PATH)
     OMP_THREAD_N = 1  # a process's OpenMP threads
+    # a process's OpenUSD (pxr.Work) threads: unset, its TBB pool takes every core of the machine (179 workers on 180
+    # cores) and spins between USD's small tasks, 85-90% of a build's CPU (a Microwave build alone: warp 152 CPU s, 13
+    # with 4; rtx 96, 21), so a machine's processes building at once starve each other
+    USD_THREAD_N = 4
     # the CPU code path of torch's MKL, the same on every machine: it picks one by the CPU otherwise, and the
     # controller's arithmetic would differ in its last bits between machines (SimulatorProcess pins OpenBLAS's kernel);
     # galaxea_dojo's assets read where the checkout links them (its NAS tree), never staged into the checkout's .tmp by
@@ -94,6 +98,7 @@ class GalaxeaDojoProcesses:
             "GALAXEA_DOJO_RENDERER": self.renderer,  # the env's renderer option (GalaxeaDojoEnv.RENDERERS)
             "PYTHONDONTWRITEBYTECODE": "1",
             "OMP_NUM_THREADS": str(self.OMP_THREAD_N),
+            "PXR_WORK_THREAD_LIMIT": str(self.USD_THREAD_N),
             # galaxea_dojo records its checkout's git status at every build: without the index's lock, which the
             # processes of a machine would contend for and one killed in its build would leave behind
             "GIT_OPTIONAL_LOCKS": "0",

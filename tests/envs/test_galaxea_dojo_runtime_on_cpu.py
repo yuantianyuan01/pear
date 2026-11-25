@@ -95,6 +95,7 @@ def test_every_process_runs_galaxea_dojo_s_python_on_its_gpu_behind_its_gpu_s_mp
     # pear's tree, the rtx renderer's ovrtx, then galaxea_dojo's checkout
     assert variables["PYTHONPATH"] == f"{REPO}:{setup.root / GalaxeaDojoProcesses.RTX_SITE}:{setup.root}"
     assert variables["GIT_OPTIONAL_LOCKS"] == "0"  # galaxea_dojo's git status at a build takes no lock
+    assert variables["PXR_WORK_THREAD_LIMIT"] == "4"  # its OpenUSD pool: 4 threads, not one a core
     assert variables["GALAXEA_DOJO_RENDERER"] == "rtx"  # the tool config's renderer
     assert (setup.root / "outputs").resolve().is_dir()  # where galaxea_dojo writes its run records
 
