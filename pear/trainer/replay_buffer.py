@@ -22,8 +22,8 @@ class PearReplayBuffer(ReplayBufferAsync):
     (_fail_loops), and the pass rates and the task sampler count the groups by the successes all the same. The looping
     trajectories of a group the DAPO filter evicts then outlive it, tagged LOOP_ONLY_TAG, and the next batch takes them
     alone, in the room of as many fewer groups as their sessions fill (a rollout_n each, rounded up): the trainer
-    trains them on their loops' onset windows alone (PearTrainerMixin._penalize_loops). A checkpoint's resume drops
-    those that wait (verl's _reissue_inflight_prompts drops a trajectory without its prompt)."""
+    trains them on their first loop's onset window alone (PearTrainerMixin._penalize_loops). A checkpoint's resume
+    drops those that wait (verl's _reissue_inflight_prompts drops a trajectory without its prompt)."""
 
     # the status of a restored prompt group that waits for room under the session cap, next to verl's own statuses
     QUEUED_STATUS = "queued"

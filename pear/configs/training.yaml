@@ -37,15 +37,17 @@ length_bonus: 0.0
 # its end). An episode with a loop in any turn fails for the training: its reward, by which GRPO and the DAPO filter
 # judge it, is 0 (PearReplayBuffer._fail_loops), and a looping success gets no length bonus; its success stays the
 # env's, which every success metric, the filter's pass rates (avg@n) and the task sampler's counts read. A group whose
-# successes loop in part is mixed for the filter so, one whose episodes all fail or loop is evicted. Of each loop, the
-# generated tokens of [onset - W, onset + W) (W = 64: LOOP_ONSET_WINDOW, its entry) get the advantage -a over GRPO's;
-# its tokens from onset + W to its end leave the loss (out of the token-mean's count too); the episode's other tokens,
-# a turn's recovery and action after a loop too, keep GRPO's advantage, a looping episode's that of a failure. A looping
-# episode of a group the DAPO filter evicts trains on its onset windows alone, in the room of fewer groups of the next
-# batch (PearTrainerMixin._penalize_loops, PearReplayBuffer.LOOP_ROOM_SHARE). It requires the DAPO filter on its
-# canonical reward (algorithm.filter_groups.enable=true, metric=reward). Counted per step: rollout/repetition/* (the
-# loops, on or off; on: the rows, windows and tails trained) and training/repetition/* (on: the judged looping
-# episodes, zeroed_episodes, and successes among them, zeroed_successes; the loop-only rows dropped). 0: off
+# successes loop in part is mixed for the filter so, one whose episodes all fail or loop is evicted. Of its first loop,
+# the generated tokens of [onset - W, onset + W) (W = 64: LOOP_ONSET_WINDOW, its entry) get the advantage -a over
+# GRPO's; every generated token after that window leaves the loss (out of the token-mean's count too): the rest of the
+# loop, its exit, the later turns and their loops, so that neither staying in a loop nor leaving it gets credit. Its
+# tokens before the window, the way into the loop, keep GRPO's advantage, a looping episode's that of a failure. A
+# looping episode of a group the DAPO filter evicts trains on its first loop's window alone, in the room of fewer groups
+# of the next batch (PearTrainerMixin._penalize_loops, PearReplayBuffer.LOOP_ROOM_SHARE). It requires the DAPO filter
+# on its canonical reward (algorithm.filter_groups.enable=true, metric=reward). Counted per step: rollout/repetition/*
+# (the loops, on or off; on: the rows, their windows' tokens, window_tokens, and those cut after them, cut_tokens) and
+# training/repetition/* (on: the judged looping episodes, zeroed_episodes, and successes among them, zeroed_successes;
+# the loop-only rows dropped). 0: off
 repetition_penalty: 0.0
 # task-adaptive sampling (pear.trainer.task_sampler.TaskSampler): the trainer draws the training rows itself, each
 # family (a row's env class) at its share of the rows, so the episode files' mix of the families stays. An env class of

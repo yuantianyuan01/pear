@@ -18,8 +18,9 @@ LOOP_COVERAGE = 0.9
 # span at LOOP_COVERAGE has such a run: one without it would repeat at most 3 tokens of every 4)
 LOOP_ONSET_RUN = 4
 # W of the repetition penalty's onset window, in response positions: the tokens of [onset - W, onset + W) around a
-# loop's onset (its first repeat) get the advantage -a; entering the loop is the decision, its tokens past the window
-# near-certain continuations of no gradient, which leave the loss (PearTrainerMixin._penalize_loops)
+# trajectory's first loop's onset (its first repeat) get the advantage -a; entering the loop is the decision, every
+# token past the window (the loop's near-certain continuations of no gradient, its exit and all after it) leaves the
+# loss (PearTrainerMixin._penalize_loops)
 LOOP_ONSET_WINDOW = 64
 
 

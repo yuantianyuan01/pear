@@ -1,8 +1,9 @@
 # The repetition penalty (repetition_penalty: a; PearReplayBuffer.loop_penalty, PearTrainerMixin._penalize_loops): a
 # looping episode fails for the training (its reward 0, which the DAPO filter judges its group by, its success the
-# env's for the pass rates and the task sampler), the generated tokens of [onset - W, onset + W) around each loop's onset
-# get the advantage -a over GRPO's and the loop's later tokens leave the loss, and a looping trajectory of a group the
-# DAPO filter evicts enters the next batch alone, trained on its onset windows alone; the replay buffer and
+# env's for the pass rates and the task sampler), the generated tokens of [onset - W, onset + W) around its first loop's
+# onset get the advantage -a over GRPO's, every token after that window leaves the loss (the loop's rest, its exit, the
+# later turns and their loops) and those before it keep GRPO's, and a looping trajectory of a group the DAPO filter
+# evicts enters the next batch alone, trained on its first loop's window alone; the replay buffer and
 # _compute_advantage on a transfer queue of their own
 import uuid
 
@@ -21,17 +22,22 @@ from verl.utils import tensordict_utils as tu
 
 N = 4  # rollout.n
 PENALTY = 1.0
-OBSERVATION = (100, 120)  # the response's positions of an observation in every trajectory: no generated token
+# the response's positions of the observations in every trajectory that long, no generated token: the first after the
+# first turn, the second after the second turn of the trajectories of more tokens than it
+OBSERVATIONS = ((100, 120), (1500, 1520))
+OBSERVATION_TOKENS = 20  # the tokens of each
 # a step's groups, oldest first, of sessions (success, response tokens, loop spans):
-#   looping           mixed, with a failure whose loop of [200, 1400) it leaves to go on to 1500 tokens
+#   looping           mixed, with a failure whose loop of [200, 1400) it leaves to end its turn, then loops again in
+#                     its next turn ([1800, 2400)), which it leaves to go on to 2600 tokens
 #   looping_success   all successes, one of which loops: mixed for the training (1, 1, 0, 1), the filter keeps it
-#   unsolved          all failures (the filter evicts it), one with a loop whose window holds the observation's positions
+#   unsolved          all failures (the filter evicts it), one with a loop whose window holds the first observation's
+#                     positions and a second loop in its next turn
 #   looping_solver    its one success loops: all failures for the training (the filter evicts it), mixed by success
 #   mixed_*           mixed without loops
 GROUPS = {
-    "looping": [(1.0, 300, []), (0.0, 1500, [[200, 1400]]), (1.0, 300, []), (0.0, 300, [])],
+    "looping": [(1.0, 300, []), (0.0, 2600, [[200, 1400], [1800, 2400]]), (1.0, 300, []), (0.0, 300, [])],
     "looping_success": [(1.0, 300, []), (1.0, 500, []), (1.0, 1500, [[300, 1500]]), (1.0, 400, [])],
-    "unsolved": [(0.0, 300, []), (0.0, 1500, [[150, 1450]]), (0.0, 300, []), (0.0, 300, [])],
+    "unsolved": [(0.0, 300, []), (0.0, 2600, [[150, 1450], [1600, 2400]]), (0.0, 300, []), (0.0, 300, [])],
     "looping_solver": [(1.0, 1300, [[400, 1250]]), (0.0, 300, []), (0.0, 300, []), (0.0, 300, [])],
     "mixed_a": [(1.0, 300, []), (0.0, 300, []), (0.0, 300, []), (0.0, 300, [])],
     "mixed_b": [(1.0, 400, []), (1.0, 300, []), (0.0, 300, []), (0.0, 300, [])],
@@ -67,7 +73,8 @@ def _trainer(penalty: float, length_bonus: float = 0.0) -> PearColocateTrainer:
 
 def _response_mask(length: int) -> torch.Tensor:
     mask = torch.ones(length, dtype=torch.int64)
-    mask[slice(*OBSERVATION)] = 0
+    for start, end in OBSERVATIONS:
+        mask[start:end] = 0
     return mask
 
 
@@ -181,7 +188,9 @@ def test_a_looping_success_fails_for_the_filter_and_grpo_and_stays_a_success_for
     assert metrics[f"{prefix}/repetition/dropped_loop_only_rows"] == 0
 
 
-def test_a_loop_s_onset_window_gets_minus_a_its_tail_leaves_the_loss_and_the_rest_keeps_grpo_s(tq_init, partitions):
+def test_the_first_loop_s_window_gets_minus_a_all_after_it_leaves_the_loss_and_all_before_it_keeps_grpo_s(
+    tq_init, partitions
+):
     batch, _, uids, _ = _sample(partitions[0], loop_penalty=True)
     names = ["advantages", "response_mask", "loss_mask"]
     # GRPO's own, by the rewards the filter judged by (a looping success's 0)
@@ -197,23 +206,28 @@ def test_a_loop_s_onset_window_gets_minus_a_its_tail_leaves_the_loss_and_the_res
     ]
     assert looping_success == pytest.approx(_grpo([1.0, 1.0, 0.0, 1.0]), abs=1e-5) and looping_success[2] < 0
 
-    # the looping failure of [200, 1400): the window of [200 - W, 200 + W) -a, the tail out of the loss, the tokens
-    # before the window and after the loop GRPO's (a failure's, negative)
+    # the looping failure: its first loop's window [200 - W, 200 + W) -a; every token after it out of the loss, the
+    # loop's rest, its exit, the next turn and that turn's loop (its window too); the tokens before the window GRPO's
+    # (a failure's, negative)
     row, grpo_row = on[f"{uids['looping']}_1_0"], grpo[f"{uids['looping']}_1_0"]
-    window, tail = _positions(1500, (200 - W, 200 + W)), _positions(1500, (200 + W, 1400))
-    trained = _response_mask(1500).bool() & ~tail
-    assert window.sum() == 2 * W and tail.sum() == 1400 - 200 - W
+    before, window = _positions(2600, (0, 200 - W)), _positions(2600, (200 - W, 200 + W))
+    cut = _positions(2600, (200 + W, 2600))
+    assert window.sum() == 2 * W and cut.sum() == 2600 - 200 - W - OBSERVATION_TOKENS
     assert (row["advantages"][window] == -PENALTY).all()
+    trained = before | window
     assert torch.equal(row["response_mask"], trained.long()) and torch.equal(row["loss_mask"], trained.long())
-    assert (row["advantages"][tail] == 0).all()
-    rest = trained & ~window
-    assert torch.equal(row["advantages"][rest], grpo_row["advantages"][rest]) and (row["advantages"][rest] < 0).all()
-    assert rest[1400:].all()  # the tokens after the loop's end
-    # the looping success's loop to its end: its window -a, its tail out, its tokens before the window GRPO's, negative
+    assert (row["advantages"][~trained] == 0).all()
+    assert torch.equal(row["advantages"][before], grpo_row["advantages"][before])
+    assert (row["advantages"][before] < 0).all()
+    # among the cut tokens: the first loop's exit, the next turn and its loop's onset window, which gets no -a
+    loop_exit, next_turn, second_window = (1400, 1500), (1520, 1800), (1800 - W, 1800 + W)
+    assert all(cut[slice(*span)].all() for span in (loop_exit, next_turn, second_window))
+    # the looping success's loop to its end: its window -a, all after it out, its tokens before the window GRPO's,
+    # negative
     row, grpo_row = on[f"{uids['looping_success']}_2_0"], grpo[f"{uids['looping_success']}_2_0"]
-    window, tail = _positions(1500, (300 - W, 300 + W)), _positions(1500, (300 + W, 1500))
-    assert (row["advantages"][window] == -PENALTY).all() and not row["response_mask"][tail].any()
-    before = _positions(1500, (0, 300 - W))
+    before, window = _positions(1500, (0, 300 - W)), _positions(1500, (300 - W, 300 + W))
+    assert (row["advantages"][window] == -PENALTY).all()
+    assert torch.equal(row["response_mask"], (before | window).long())
     assert torch.equal(row["advantages"][before], grpo_row["advantages"][before])
     assert (row["advantages"][before] < 0).all()
     # every other session of the kept groups as GRPO left it
@@ -226,24 +240,33 @@ def test_a_loop_s_onset_window_gets_minus_a_its_tail_leaves_the_loss_and_the_res
     assert metrics == {
         "rollout/repetition/penalized_rows": 4,
         "rollout/repetition/loop_only_rows": 2,
-        # the kept rows' windows whole, the unsolved one's without the observation, the looping solver's whole
-        "rollout/repetition/window_tokens": 2 * W + 2 * W + (2 * W - (OBSERVATION[1] - OBSERVATION[0])) + 2 * W,
-        "rollout/repetition/tail_tokens": (1400 - 264) + (1500 - 364) + (1450 - 214) + (1250 - 464),
+        # the first loops' windows: the kept rows' whole, the unsolved one's without the first observation, the looping
+        # solver's whole
+        "rollout/repetition/window_tokens": 2 * W + 2 * W + (2 * W - OBSERVATION_TOKENS) + 2 * W,
+        # every generated token after them, to the response's end: the second observation apart, which the rows of
+        # 2600 tokens hold
+        "rollout/repetition/cut_tokens": (2600 - 264 - OBSERVATION_TOKENS)
+        + (1500 - 364)
+        + (2600 - 214 - OBSERVATION_TOKENS)
+        + (1300 - 464),
     }
 
 
-def test_an_evicted_group_s_looping_trajectory_trains_on_its_onset_window_alone(tq_init, partitions):
+def test_an_evicted_group_s_looping_trajectory_trains_on_its_first_loop_s_window_alone(tq_init, partitions):
     batch, _, uids, _ = _sample(partitions[0], loop_penalty=True)
     _trainer(PENALTY)._compute_advantage(batch, metrics={})
     on = _fields(batch, ["advantages", "response_mask", "loss_mask"])
 
-    # unsolved's loop of [150, 1450): the window [150 - W, 150 + W) holds the observation's positions, none trained
-    for (name, session_id), (onset, length) in zip(LOOP_ONLY, [(150, 1500), (400, 1300)], strict=True):
+    # unsolved's first loop of [150, 1450): the window [150 - W, 150 + W) holds the first observation's positions, none
+    # trained; its second loop's window none of the loss
+    for (name, session_id), (onset, length) in zip(LOOP_ONLY, [(150, 2600), (400, 1300)], strict=True):
         row = on[f"{uids[name]}_{session_id}_0"]
         window = _positions(length, (onset - W, onset + W))
         assert torch.equal(row["response_mask"], window.long()) and torch.equal(row["loss_mask"], window.long())
         assert torch.equal(row["advantages"], -PENALTY * window.float())
-    assert on[f"{uids['unsolved']}_1_0"]["response_mask"].sum() == 2 * W - (OBSERVATION[1] - OBSERVATION[0])
+    unsolved = on[f"{uids['unsolved']}_1_0"]
+    assert unsolved["response_mask"].sum() == 2 * W - OBSERVATION_TOKENS
+    assert not unsolved["response_mask"][1600 - W : 1600 + W].any() and not unsolved["advantages"][1600:].any()
 
 
 def test_the_length_bonus_leaves_out_a_looping_success(tq_init, partitions):
