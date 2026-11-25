@@ -119,6 +119,23 @@ def test_a_server_warms_up_every_action_mode_on_its_gpu_by_index_before_any_proc
     assert FakeMps.started  # the processes' daemons only after the warm-up
 
 
+def test_every_rtx_process_starts_from_its_own_copy_of_the_warm_up_s_shader_cache(setup, monkeypatch):
+    def warm_up_reply(process, request, timeout):  # the warm-up's frames compile the renderer's pipelines
+        cache = Path(process.variables["OVRTX_SHADER_CACHE_PATH"]) / "GLCache"
+        cache.mkdir(exist_ok=True)
+        (cache / "pipelines.bin").write_bytes(b"compiled")
+        return pickle.dumps({})
+
+    monkeypatch.setattr(SimulatorProcess, "call", warm_up_reply)
+    processes, _ = GalaxeaDojoFrankaEnv.setup_env(setup.context)
+
+    warm_up_cache = setup.local_dir / GalaxeaDojoProcesses.RTX_SHADER_CACHE_DIR_NAME / "warm-up"
+    assert {warm_up.variables["OVRTX_SHADER_CACHE_PATH"] for warm_up in setup.warm_ups} == {str(warm_up_cache)}
+    caches = [Path(process.variables["OVRTX_SHADER_CACHE_PATH"]) for process in processes]
+    assert caches == [warm_up_cache.parent / process.name for process in processes]  # one a process
+    assert all((cache / "GLCache" / "pipelines.bin").read_bytes() == b"compiled" for cache in caches)
+
+
 def test_a_renderer_the_env_class_has_not_fails_the_server(setup):
     setup.context.config["renderer"] = "rtx-pt"
 
@@ -132,6 +149,7 @@ def test_the_warp_renderer_runs_galaxea_dojo_s_checkout_alone_on_the_path(setup)
 
     assert processes[0].variables["PYTHONPATH"] == f"{REPO}:{setup.root}"
     assert processes[0].variables["GALAXEA_DOJO_RENDERER"] == "warp"
+    assert "OVRTX_SHADER_CACHE_PATH" not in processes[0].variables  # no driver shader cache of its own
     assert FakeMps.started == [1, 1]  # a warp process opens one MPS client: 32 processes a daemon
     assert processes[33].variables["CUDA_MPS_PIPE_DIRECTORY"].endswith("-g1-1")
 

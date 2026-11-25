@@ -17,7 +17,8 @@ from pear.sim.schemas import ServerContext
 class GalaxeaDojoProcesses:
     """A server's simulator processes (GalaxeaDojoEnv.setup_env), set up from its tool config and the GALAXEA_DOJO_*
     variables of its machine: each runs galaxea_dojo's checkout in its Python, sharing the server's Warp kernel cache
-    (filled by its warm-up) and its GPUs' MPS daemons."""
+    (filled by its warm-up) and its GPUs' MPS daemons; under rtx each has a driver shader cache of its own, a copy of
+    the warm-up's."""
 
     MAX_CONCURRENT_START_N = 8  # the processes of a server that may be starting at once
     # the processes of one MPS daemon, by renderer: its MPS server takes 48 client contexts ("Maximum number of clients
@@ -26,6 +27,13 @@ class GalaxeaDojoProcesses:
     # their episodes, whose new contexts may come before the old ones are gone
     PROCESSES_PER_MPS_DAEMON = {"warp": 32, "rtx": 16}
     WARP_CACHE_DIR_NAME = "warp"  # the server's Warp kernel cache (WARP_CACHE_PATH)
+    # the rtx processes' driver shader caches (OVRTX_SHADER_CACHE_PATH), the warm-up's and one a process: the driver
+    # gives a cache file to one process at a time, and a process that finds it taken starts an empty one and compiles
+    # the renderer's ray-tracing pipelines anew (a Microwave build's first frame: 121 s, 941 CPU s and 6 GB more host
+    # memory, against 2.7 s and 3 CPU s warm; 32 processes of a GPU building at once on one cache: 1 built in 20
+    # minutes, on copies of it: all 32 in 105 s). A process starts again only after its last start ended, so it never
+    # meets itself on its cache
+    RTX_SHADER_CACHE_DIR_NAME = "rtx_shader_cache"
     OMP_THREAD_N = 1  # a process's OpenMP threads
     # a process's OpenUSD (pxr.Work) threads: unset, its TBB pool takes every core of the machine (179 workers on 180
     # cores) and spins between USD's small tasks, 85-90% of a build's CPU (a Microwave build alone: warp 152 CPU s, 13
@@ -75,6 +83,8 @@ class GalaxeaDojoProcesses:
 
         shutil.rmtree(self.local_dir, ignore_errors=True)  # an earlier server's on these GPUs: died with it
         (self.local_dir / self.WARP_CACHE_DIR_NAME).mkdir(parents=True)
+        if self.renderer == "rtx":
+            (self.local_dir / self.RTX_SHADER_CACHE_DIR_NAME / "warm-up").mkdir(parents=True)
         # where galaxea_dojo writes its run records: the checkout's outputs/, or the machine's directory it links to
         (self.root / "outputs").resolve().mkdir(parents=True, exist_ok=True)
         self._warm_up()
@@ -113,6 +123,9 @@ class GalaxeaDojoProcesses:
         the env class's warm-up episodes (WARM_UP_EPISODES) and takes one action that changes nothing, whose control
         step and frames compile the kernels the build does not; raises RuntimeError if one failed."""
         hold = {part: dict.fromkeys(quantities, 0.0) for part, quantities in self.env_class.SCHEMA.items()}
+        variables = self.variables(self.context.gpu_ids[0], None)
+        if self.renderer == "rtx":  # its frames fill the shader cache the server's processes start from
+            variables["OVRTX_SHADER_CACHE_PATH"] = str(self.local_dir / self.RTX_SHADER_CACHE_DIR_NAME / "warm-up")
         start_time = time.monotonic()
         for number, env_args in enumerate(self.env_class.WARM_UP_EPISODES):
             process = SimulatorProcess(
@@ -120,7 +133,7 @@ class GalaxeaDojoProcesses:
                 self.env_class,
                 str(self.python),
                 [],
-                self.variables(self.context.gpu_ids[0], None),
+                variables,
                 self.root,
                 self.context.log_dir,
             )
@@ -142,10 +155,12 @@ class GalaxeaDojoProcesses:
                 process.wait_or_kill(None)  # it closes the episode and exits
             if error is not None:
                 raise RuntimeError(f"the warm-up of {env_args} failed: {error}; see {process.log_path}")
-        self.context.log(f"warmed up Warp's kernel cache in {time.monotonic() - start_time:.0f}s")
+        caches = "Warp's kernel cache and the shader cache" if self.renderer == "rtx" else "Warp's kernel cache"
+        self.context.log(f"warmed up {caches} in {time.monotonic() - start_time:.0f}s")
 
     def _processes(self) -> list[SimulatorProcess]:
-        """The server's processes, its GPUs' MPS daemons started for them."""
+        """The server's processes, its GPUs' MPS daemons started for them (and under rtx their shader caches copied
+        from the warm-up's)."""
         processes, per_daemon = [], self.PROCESSES_PER_MPS_DAEMON[self.renderer]
         for gpu in self.context.gpu_ids:
             for number in range(self.processes_per_gpu):
@@ -156,15 +171,15 @@ class GalaxeaDojoProcesses:
                         self.local_dir / "mps" / label, self.context.log_dir / f"mps-{label}.log", gpu
                     )
                     mps_daemon.start()
+                name = f"{self.host}-g{gpu}-p{number}"
+                variables = self.variables(gpu, mps_daemon)
+                if self.renderer == "rtx":
+                    shader_cache = self.local_dir / self.RTX_SHADER_CACHE_DIR_NAME / name
+                    shutil.copytree(self.local_dir / self.RTX_SHADER_CACHE_DIR_NAME / "warm-up", shader_cache)
+                    variables["OVRTX_SHADER_CACHE_PATH"] = str(shader_cache)
                 processes.append(
                     SimulatorProcess(
-                        f"{self.host}-g{gpu}-p{number}",
-                        self.env_class,
-                        str(self.python),
-                        [],
-                        self.variables(gpu, mps_daemon),
-                        self.root,
-                        self.context.log_dir,
+                        name, self.env_class, str(self.python), [], variables, self.root, self.context.log_dir
                     )
                 )
 
