@@ -18,7 +18,6 @@ from pear.agent_loop.episode import EndReason
 from pear.agent_loop.repetition import LOOP_PENALTY_TOKENS
 from pear.envs.tool import EnvironmentTool
 from pear.monitor.progress_tracker import ProgressTracker
-from pear.trainer import staleness
 from pear.trainer.replay_buffer import PearReplayBuffer
 from pear.trainer.task_sampler import TaskSampler
 from pear.utils.logging_utils import get_logger
@@ -580,31 +579,8 @@ class PearTrainerMixin(SessionCapMixin):
         batch = super()._compute_advantage(batch, metrics)
         if float(self.config.repetition_penalty) > 0.0:
             self._penalize_loops(batch, metrics)
-        self._tag_staleness(batch)
 
         return batch
-
-    def _update_actor(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
-        """verl's update of the actor, its sums of ppo_kl by the staleness of the tokens' policy version (the rows
-        _tag_staleness tagged) divided: actor/kl_by_staleness/* (pear.trainer.staleness.kl_by_bucket)."""
-        batch = super()._update_actor(batch, metrics)
-        staleness.kl_by_bucket(metrics)
-
-        return batch
-
-    def _tag_staleness(self, batch: KVBatchMeta) -> None:
-        """Each row's staleness (pear.trainer.staleness.FIELD) in the transfer queue, which the actor's micro-batches
-        carry to the engine's sums of ppo_kl by staleness: the policy versions its tokens lag behind the weights the
-        step trains (verl's trajectory_staleness, (global_steps - 1) - the version) when its tags' versions agree,
-        MIXED when it spans a weight sync. A padding row (no generated token) counts as MIXED."""
-        values = [
-            (self.global_steps - 1) - tag["max_global_steps"]
-            if tag["min_global_steps"] == tag["max_global_steps"] and not tag.get("is_padding", False)
-            else staleness.MIXED
-            for tag in batch.tags
-        ]
-        fields = TensorDict({staleness.FIELD: torch.tensor(values, dtype=torch.int64)}, batch_size=len(values))
-        tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=fields)
 
     def _penalize_loops(self, batch: KVBatchMeta, metrics: dict) -> None:
         """The repetition penalty (repetition_penalty: a), on the advantages GRPO gave the batch in the transfer queue:
