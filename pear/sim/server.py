@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import queue
 import socket
@@ -55,6 +56,10 @@ class Server:
         self.idle_indices: queue.Queue[int] = queue.Queue()  # the processes found idle, for the calls to acquire
         self.state_condition = threading.Condition()  # a process's daemon waits on it until nothing uses the process
         self.start_permits = threading.Semaphore(max_concurrent_start_n)  # each held from a start to its ready message
+        # each held through an open's request, when the family caps its opens (an open waiting for one has not started
+        # its timeout)
+        open_n = env_class.max_concurrent_open_n(config)
+        self.open_permits = asyncio.Semaphore(open_n) if open_n is not None else contextlib.nullcontext()
         self.call_threads = ThreadPoolExecutor(max_workers=len(self.processes))  # the calls' blocking waits
 
         # a process dies with the thread that started it (die_with_parent): its daemon, which lives as long as the
@@ -98,8 +103,10 @@ class Server:
         """Returns an idle process's reply to the open of the episode ``uid`` of ``env_args`` as the process pickled it;
         the process keeps the episode until its close."""
         index = await self._acquire(uid)
-
-        return await self._call(index, {"op": StatefulEnv.OPEN_OP, "env_args": env_args}, self.env_class.OPEN_TIMEOUT_S)
+        async with self.open_permits:
+            return await self._call(
+                index, {"op": StatefulEnv.OPEN_OP, "env_args": env_args}, self.env_class.OPEN_TIMEOUT_S
+            )
 
     async def step(self, uid: str, action: Any) -> bytes:
         """Returns the reply of the episode ``uid``'s process to ``action`` as the process pickled it."""

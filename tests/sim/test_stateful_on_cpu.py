@@ -33,9 +33,10 @@ HUNG_STEP_TIMEOUT_S = 1.0  # the servers' step timeout where a test hangs a step
 # The env class of these tests' servers, from a module every process of the Ray cluster imports: its process context
 # and episodes marked in the file $MARKS, a line each ending with the process's pid and the time; a server serves the
 # processes the settings file next to the marks names (how many, how many start at once, each one's start in seconds,
-# the env args of a warm-up, if any, the server's own start timeout and its steps' timeout, if any) and writes its GPUs
-# next to them, under its pid; a start that finds the file "hang" next to the marks hangs; env args or an action can
-# crash its process, hang it, lose its scene, refuse its start or fail the env's code
+# the env args of a warm-up, if any, the server's own start timeout and its steps' timeout, if any, how many opens it
+# runs at once) and writes its GPUs next to them, under its pid; a start that finds the file "hang" next to the marks
+# hangs; env args or an action can crash its process, hang it, lose its scene, refuse its start, fail the env's code or
+# take a while (sleep)
 ENV = r"""
 import json, os, sys, time
 from contextlib import contextmanager
@@ -66,6 +67,10 @@ class MarkedEnv(StatefulEnv):
         cls.mark("ready", name)
         yield
         cls.mark("end", name)
+
+    @classmethod
+    def max_concurrent_open_n(cls, config):
+        return json.loads(Path(os.environ["MARKS"]).with_name("settings.json").read_text())["max_concurrent_open_n"]
 
     @classmethod
     def setup_env(cls, context):
@@ -105,6 +110,8 @@ class MarkedEnv(StatefulEnv):
     def act(request):
         if request.get("crash"):
             os._exit(3)
+        if request.get("sleep"):
+            time.sleep(request["sleep"])
         if request.get("hang"):
             time.sleep(3600)
         if request.get("lost"):
@@ -153,11 +160,13 @@ class Servers(StartedPool):
         server_n: int = 1,
         start_timeout_s: float | None = None,
         step_timeout_s: float | None = None,
+        max_concurrent_open_n: int | None = None,
     ) -> list:
         """Starts the pool of ``server_n`` servers of MarkedEnv as the driver does, each with ``process_n`` processes,
         at most ``max_concurrent_start_n`` (default all) of them starting at once, each taking ``start_s``, after a
         warm-up of ``warm`` if given, with the servers' own START_TIMEOUT_S ``start_timeout_s`` and their STEP_TIMEOUT_S
-        ``step_timeout_s`` if given; makes a client after it and returns the servers."""
+        ``step_timeout_s`` if given, and at most ``max_concurrent_open_n`` (default all) opens at once; makes a client after
+        it and returns the servers."""
         settings = {
             "process_n": process_n,
             "max_concurrent_start_n": max_concurrent_start_n or process_n,
@@ -165,6 +174,7 @@ class Servers(StartedPool):
             "warm": warm,
             "start_timeout_s": start_timeout_s,
             "step_timeout_s": step_timeout_s,
+            "max_concurrent_open_n": max_concurrent_open_n,
         }
         self.marks_file.with_name("settings.json").write_text(json.dumps(settings))
         config = {"server_n": server_n, "log_dir": str(self.log_dir)}
@@ -376,6 +386,32 @@ def test_a_server_starts_no_more_processes_at_once_than_its_env_allows(servers):
         ["start", "a2"],
         ["ready", "a2"],
     ]
+
+
+def test_a_server_runs_no_more_opens_at_once_than_its_env_allows(servers):
+    servers.start(process_n=3, max_concurrent_open_n=1)
+
+    async def open_three():
+        return await asyncio.gather(*(servers.client.open(f"e{k}", {"task": k, "sleep": 0.5}) for k in range(3)))
+
+    opened = asyncio.run(open_three())
+
+    assert sorted(result["env_args"]["task"] for result in opened) == [0, 1, 2]
+    times = sorted(float(mark[-1]) for mark in servers.marks() if mark[0] == "open")
+    # each open began once the one before it ended: half a second apart at least
+    assert len(times) == 3 and all(later - earlier >= 0.5 for earlier, later in zip(times, times[1:]))
+
+
+def test_a_server_runs_its_opens_side_by_side_by_default(servers):
+    servers.start(process_n=3)
+
+    async def open_three():
+        return await asyncio.gather(*(servers.client.open(f"e{k}", {"task": k, "sleep": 0.5}) for k in range(3)))
+
+    asyncio.run(open_three())
+
+    times = sorted(float(mark[-1]) for mark in servers.marks() if mark[0] == "open")
+    assert len(times) == 3 and times[-1] - times[0] < 0.5
 
 
 def test_the_servers_go_where_ray_finds_their_gpus(servers):

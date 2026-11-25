@@ -164,3 +164,8 @@ def test_a_machine_that_set_another_code_path_is_refused(setup, monkeypatch):
 
     with pytest.raises(ValueError, match="MKL_CBWR=AVX2"):
         GalaxeaDojoFrankaEnv.setup_env(setup.context)
+
+
+def test_a_server_runs_eight_rtx_opens_at_once_and_warp_opens_uncapped():
+    assert GalaxeaDojoFrankaEnv.max_concurrent_open_n({"renderer": "rtx"}) == 8
+    assert GalaxeaDojoFrankaEnv.max_concurrent_open_n({"renderer": "warp"}) is None

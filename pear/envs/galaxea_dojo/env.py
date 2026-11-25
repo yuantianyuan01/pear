@@ -44,6 +44,9 @@ class GalaxeaDojoEnv(StatefulEnv):
     # reaches its processes as GALAXEA_DOJO_RENDERER: Newton's Warp raytracer, fast and on any GPU (1.0-2.4 GB a
     # process); or RTX real-time path tracing at DLSS quality, truer light at 1.5-7x the step's time and 4-5 GB a process
     RENDERERS = {"warp": {"renderer": "warp"}, "rtx": {"renderer": "rtx-rtpt", "dlss": "quality"}}
+    # the opens a server runs at once, by renderer: an rtx open's first frame takes about 50 CPU seconds, and 32 at once
+    # on one GPU took up to 10 min (one 1,600 CPU seconds) where 16 at once took about a minute; warp's are not capped
+    MAX_CONCURRENT_OPEN_N = {"warp": None, "rtx": 8}
     # the action modes the class drives, by preference: the tool pose, else the velocity (MotionController)
     ACTION_MODES = ("eef_pose", "eef")
     # galaxea_dojo's run records (RunSession) go to the checkout's outputs/, where each process keeps its own until its
@@ -77,6 +80,10 @@ class GalaxeaDojoEnv(StatefulEnv):
     def session_cap(cls, config: dict[str, Any]) -> int:
         # an episode holds a process from its open to its close: the processes of every server, a GPU's each
         return int(config["server_n"]) * int(config["processes_per_gpu"])
+
+    @classmethod
+    def max_concurrent_open_n(cls, config: dict[str, Any]) -> int | None:
+        return cls.MAX_CONCURRENT_OPEN_N[config["renderer"]]
 
     @classmethod
     def setup_env(cls, context: ServerContext) -> tuple[list[SimulatorProcess], int]:

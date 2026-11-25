@@ -100,6 +100,12 @@ class BaseEnv(ABC):
         return None
 
     @classmethod
+    def max_concurrent_open_n(cls, config: dict[str, Any]) -> int | None:
+        """Returns how many episode opens a server of the tool config ``config`` runs at once; the others wait for one
+        to end, before their own timeout starts (by default None: as many as the server has processes)."""
+        return None
+
+    @classmethod
     @abstractmethod
     def setup_env(cls, context: ServerContext) -> tuple[list[SimulatorProcess], int]:
         """Sets up the env for the server of ``context`` from the machine's variables: its simulator processes (each
