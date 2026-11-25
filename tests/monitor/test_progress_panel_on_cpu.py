@@ -196,6 +196,7 @@ def test_the_rows_of_a_run_with_finished_episodes(sampled_replica):
         "one": 0,
         "end_reason": {"env": 3, "budget": 1},
         "tasks": {"task_10": [1, 0], "task_2": [3, 1]},
+        "task_loops": {},
     }
     view = PanelView(target_trajectory_n=4, rollout_n=2, run_name="run", is_tty=False)
 
@@ -207,9 +208,18 @@ def test_the_rows_of_a_run_with_finished_episodes(sampled_replica):
         "ended by  env 3 · budget 1",
         # in natural order: task_2 before task_10
         "tasks     task_2 1/3  task_10 0/1",
+        "loops     none",
         "engines   1/1 up · gen 0.5k tok/s · prompt 2k tok/s · 3 running · 1 waiting · 6 preempt/min",
         "cache hit 80.0%",
     ]
+    assert "loops" not in view._line(stats, RUNNING, DriverLog(), sampled_replica(), now=10.0)
+
+    # the tasks of the most looping episodes, the most first, TOP_LOOP_TASKS of them
+    stats["task_loops"] = {f"task_{index}": index for index in range(1, PanelView.TOP_LOOP_TASKS + 2)}
+    rows = list(view._rows(stats, RUNNING, DriverLog(), sampled_replica(), now=10.0, width=120))
+    loops = "task_6 6  task_5 5  task_4 4  task_3 3  task_2 2"
+    assert "".join(text for text, _ in rows[6]) == f"loops     {loops}"
+    assert f" | loops {loops} | " in view._line(stats, RUNNING, DriverLog(), sampled_replica(), now=10.0)
 
 
 def test_the_batch_row_counts_the_groups_ready_for_the_trainer_and_those_in_flight():
@@ -271,6 +281,7 @@ def test_the_tracker_shows_the_step_under_way_and_hands_the_trainer_each_step_s_
         1.0,
     )
     assert first["tasks"] == {"task_1": [2, 1], "task_2": [1, 1]}
+    assert first["task_loops"] == {}
     # the turns of the launch's episodes
     assert (first["turns"], second["turns"]) == (15, 20)
     assert (first["first_step"], second["first_step"]) == (5, 5)

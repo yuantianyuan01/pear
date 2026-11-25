@@ -17,9 +17,10 @@ LOOP_COVERAGE = 0.9
 # a loop's ends: its first and its last LOOP_ONSET_RUN tokens in a row that each repeat the token a period before (a
 # span at LOOP_COVERAGE has such a run: one without it would repeat at most 3 tokens of every 4)
 LOOP_ONSET_RUN = 4
-# the generated tokens of a loop a repetition penalty takes, from its onset: entering the loop is the decision, its
-# later tokens near-certain continuations of little gradient that would only fill the loss's token mean
-LOOP_PENALTY_TOKENS = 1024
+# W of the repetition penalty's onset window, in response positions: the tokens of [onset - W, onset + W) around a
+# loop's onset (its first repeat) get the advantage -a; entering the loop is the decision, its tokens past the window
+# near-certain continuations of no gradient, which leave the loss (PearTrainerMixin._penalize_loops)
+LOOP_ONSET_WINDOW = 64
 
 
 def loop_spans(token_ids: Sequence[int]) -> list[tuple[int, int]]:

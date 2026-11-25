@@ -271,7 +271,7 @@ def _sample(partition_id: str) -> tuple[list[str], dict, dict[str, str]]:
         max_inflight_sessions=None,
         max_inflight_sessions_by_tool=None,
         raise_run_fault=lambda: None,
-        keep_loops=False,
+        loop_penalty=False,
     )
     batch, metrics = replay_buffer.sample(global_steps=1, partition_id=partition_id, batch_size=len(KEPT))
     return batch, metrics, uids

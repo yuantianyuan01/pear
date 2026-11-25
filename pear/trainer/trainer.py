@@ -15,7 +15,7 @@ from tensordict import TensorDict
 from transfer_queue import KVBatchMeta
 
 from pear.agent_loop.episode import EndReason
-from pear.agent_loop.repetition import LOOP_PENALTY_TOKENS
+from pear.agent_loop.repetition import LOOP_ONSET_WINDOW
 from pear.envs.tool import EnvironmentTool
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.trainer.replay_buffer import PearReplayBuffer
@@ -167,7 +167,15 @@ class PearTrainerMixin(SessionCapMixin):
             raise ValueError("task_sampling.enable=true requires algorithm.filter_groups.enable=true")
         repetition_penalty = float(config.repetition_penalty)
         if repetition_penalty < 0.0:
-            raise ValueError(f"repetition_penalty={repetition_penalty}: 0 (off) or a loop span's advantage, negated")
+            raise ValueError(f"repetition_penalty={repetition_penalty}: 0 (off) or a loop onset's advantage, negated")
+        # a looping episode fails by its rm_scores, which the replay buffer sets to 0 as the DAPO filter judges its group
+        # by them (PearReplayBuffer._fail_loops)
+        filter_groups = config.algorithm.filter_groups
+        if repetition_penalty > 0.0 and not (filter_groups.enable and filter_groups.metric == "reward"):
+            raise ValueError(
+                f"repetition_penalty={repetition_penalty} requires algorithm.filter_groups.enable=true with "
+                "algorithm.filter_groups.metric=reward"
+            )
 
         super().__init__(config)
         # restored in-flight prompt groups the refill sends first, under the session cap
@@ -178,9 +186,10 @@ class PearTrainerMixin(SessionCapMixin):
         self.progress_tracker: ray.actor.ActorHandle | None = None
 
     def _replay_buffer_kwargs(self, replay_buffer_kwargs: dict[str, Any]) -> dict[str, Any]:
-        # a repetition penalty trains the looping trajectories of the groups the DAPO filter evicts on their loops
-        keep_loops = float(self.config.repetition_penalty) > 0.0
-        return {**super()._replay_buffer_kwargs(replay_buffer_kwargs), "keep_loops": keep_loops}
+        # under a repetition penalty a looping episode fails for the training, and the looping trajectories of the
+        # groups the DAPO filter evicts train on their loops' onsets
+        loop_penalty = float(self.config.repetition_penalty) > 0.0
+        return {**super()._replay_buffer_kwargs(replay_buffer_kwargs), "loop_penalty": loop_penalty}
 
     def _init_dataloader(self) -> None:
         super()._init_dataloader()
@@ -354,9 +363,10 @@ class PearTrainerMixin(SessionCapMixin):
             ]
             tq.kv_batch_put(keys=complete_uids, partition_id=partition_id, tags=tags)
 
-        # the success of each session a restored group stored (its reward_extra_info, which the reward the replay
-        # buffer judges the group by equals): the progress tracker judges the group from all of its sessions where its
-        # last one ends, in this launch; the line is a backfill's window_stats(prior_outcomes)
+        # the success of each session a restored group stored (its reward_extra_info: the reward the replay buffer
+        # judges the group by is a looping success's 0 under the repetition penalty): the progress tracker judges the
+        # group from all of its sessions where its last one ends, in this launch; the line is a backfill's
+        # window_stats(prior_outcomes)
         saved_keys = [
             key for group in restored_groups if group.uid not in stale_uids for key in stored_keys_by_uid[group.uid]
         ]
@@ -583,15 +593,17 @@ class PearTrainerMixin(SessionCapMixin):
         return batch
 
     def _penalize_loops(self, batch: KVBatchMeta, metrics: dict) -> None:
-        """The repetition penalty (repetition_penalty: a), on the advantages GRPO gave the batch in the transfer queue:
-        the first LOOP_PENALTY_TOKENS generated tokens of each of a trajectory's loop spans (its extra_fields'
-        loop_spans, each loop from its onset to its end: PearAgentLoop) get the advantage -a, its other tokens keep
-        theirs (a loop's later tokens, and a turn's recovery and action after a loop, too). A loop-only trajectory
-        (tagged PearReplayBuffer.LOOP_ONLY_TAG: a looping one of a group the DAPO filter evicted, alone in the batch)
-        trains on those tokens alone: its other tokens' advantage 0 and out of its response_mask and loss_mask, so that
-        neither the loss nor its token-mean's count of the mini-batch's tokens takes them. The rows with a span, the
-        loop-only ones and the tokens given -a go to rollout/repetition/*. A trajectory a checkpoint's transfer queue
-        held may come from an agent loop that recorded no loop spans: it has none."""
+        """The repetition penalty (repetition_penalty: a) on the advantages GRPO gave the batch in the transfer queue,
+        from the rewards of 0 its looping trajectories have (PearReplayBuffer._fail_loops): for each of a trajectory's
+        loop spans (its extra_fields' loop_spans, each loop from its onset to its end: PearAgentLoop), the generated
+        tokens of [onset - W, onset + W) (W: LOOP_ONSET_WINDOW, the window cut at the loop's end) get the advantage -a
+        (its window), and those from onset + W to the loop's end leave the loss (its tail): advantage 0, out of
+        response_mask and loss_mask, so that neither the loss nor its token-mean's count of the mini-batch's tokens
+        takes them. Its other tokens keep GRPO's advantage, a turn's recovery and action after a loop too. A loop-only
+        trajectory (tagged PearReplayBuffer.LOOP_ONLY_TAG: a looping one of a group the DAPO filter evicted, alone in
+        the batch) trains on its windows alone, every other token out of the loss. The rows with a span, the loop-only
+        ones, the window tokens and the tail tokens go to rollout/repetition/*. A trajectory a checkpoint's transfer
+        queue held may come from an agent loop that recorded no loop spans: it has none."""
         penalty = float(self.config.repetition_penalty)
         rows = [(key, tag) for key, tag in zip(batch.keys, batch.tags, strict=True) if not tag.get("is_padding", False)]
         data = tq.kv_batch_get(
@@ -604,7 +616,7 @@ class PearTrainerMixin(SessionCapMixin):
             if fields["loop_spans"]:
                 spans[key] = (fields["loop_spans"], bool(tag.get(PearReplayBuffer.LOOP_ONLY_TAG)))
 
-        penalized_n = 0
+        window_n = tail_n = 0
         if spans:
             keys = list(spans)
             fields = ["advantages", "response_mask", "loss_mask"]
@@ -613,19 +625,23 @@ class PearTrainerMixin(SessionCapMixin):
             for row, key in enumerate(keys):
                 key_spans, loop_only = spans[key]
                 generated = response_masks[row].bool()
-                penalized = torch.zeros(len(generated), dtype=torch.bool)
+                window, tail = torch.zeros_like(generated), torch.zeros_like(generated)
                 for start, end in key_spans:
                     if not 0 <= start < end <= len(generated):
                         raise ValueError(f"{key}'s loop span [{start}, {end}) is not in its {len(generated)} tokens")
-                    # the span's first generated tokens, past any it holds of the turn's injected THINK_CLOSE
-                    positions = start + torch.nonzero(generated[start:end]).flatten()[:LOOP_PENALTY_TOKENS]
-                    penalized[positions] = True
-                kept = torch.zeros_like(advantages[row]) if loop_only else advantages[row]
-                advantages[row] = torch.where(penalized, torch.full_like(kept, -penalty), kept)
-                if loop_only:
-                    response_masks[row] = response_masks[row] * penalized
-                    loss_masks[row] = loss_masks[row] * penalized
-                penalized_n += int(penalized.sum())
+                    window[max(start - LOOP_ONSET_WINDOW, 0) : min(start + LOOP_ONSET_WINDOW, end)] = True
+                    tail[start + LOOP_ONSET_WINDOW : end] = True
+                # of the generated tokens alone (a turn's injected THINK_CLOSE and the observations are none)
+                window &= generated
+                tail &= generated & ~window
+                trained = window if loop_only else generated & ~tail  # the tokens the loss takes
+                penalized = torch.full_like(advantages[row], -penalty)
+                kept = torch.where(trained, advantages[row], torch.zeros_like(advantages[row]))
+                advantages[row] = torch.where(window, penalized, kept)
+                response_masks[row] = response_masks[row] * trained
+                loss_masks[row] = loss_masks[row] * trained
+                window_n += int(window.sum())
+                tail_n += int(tail.sum())
             output = {
                 field: torch.nested.as_nested_tensor(values, layout=torch.jagged)
                 for field, values in zip(fields, (advantages, response_masks, loss_masks), strict=True)
@@ -634,7 +650,8 @@ class PearTrainerMixin(SessionCapMixin):
 
         metrics["rollout/repetition/penalized_rows"] = len(spans)
         metrics["rollout/repetition/loop_only_rows"] = sum(loop_only for _, loop_only in spans.values())
-        metrics["rollout/repetition/penalized_tokens"] = penalized_n
+        metrics["rollout/repetition/window_tokens"] = window_n
+        metrics["rollout/repetition/tail_tokens"] = tail_n
 
     def _shape_scores(self, data: DataProto, batch_keys: list[str], metrics: dict) -> None:
         """The length bonus of each group's successes (length_bonus: λ), in the rewards GRPO's advantages take: a success
@@ -642,9 +659,9 @@ class PearTrainerMixin(SessionCapMixin):
         (Lmax - Lmin)), Lmin and Lmax its group's successes' fewest and most, when the group has two successes or more
         of different lengths. The batch holds every trajectory of its groups (verl's sample takes a group whole, its
         restored and resumed sessions included) and each group once; the replay buffer judged them by their rm_scores,
-        the successes, which stay as they are, and so does every success metric. The bonuses applied, over the
-        successes they apply to, and their groups go to rollout/length_bonus/* (0 when none applies). Off (λ = 0): no
-        change, no metric."""
+        the successes (a looping one's 0 under the repetition penalty: PearReplayBuffer._fail_loops, a failure here),
+        which stay as they are, and so does every success metric. The bonuses applied, over the successes they apply
+        to, and their groups go to rollout/length_bonus/* (0 when none applies). Off (λ = 0): no change, no metric."""
         length_bonus = float(self.config.length_bonus)
         if length_bonus == 0.0:
             return
@@ -653,7 +670,8 @@ class PearTrainerMixin(SessionCapMixin):
         sessions = [key.rsplit("_", 1)[0] for key in batch_keys]
         if len(set(sessions)) != len(sessions):
             raise ValueError("the length bonus takes one trajectory per session; a session of the batch has several")
-        # a reward is the episode's success (PearAgentLoop.run), on its last response token
+        # a reward is the episode's success (PearAgentLoop.run), on its last response token; a looping one's 0 under the
+        # repetition penalty
         rm_scores = data.batch["rm_scores"]
         successes = rm_scores.sum(dim=-1)
         if not torch.all((successes == 0.0) | (successes == 1.0)):

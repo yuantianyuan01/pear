@@ -2,7 +2,9 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 
 import numpy as np
+import torch
 import transfer_queue as tq
+from tensordict import TensorDict
 from transfer_queue import KVBatchMeta
 
 from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
@@ -15,11 +17,13 @@ class PearReplayBuffer(ReplayBufferAsync):
     included): a fault fails every group it reaches, which the buffer would otherwise replace without end (pass after
     pass, never reaching a poll, when the fault fails them at once, as a dead replica does), or never fill a batch
     with. With task sampling it hands each judged training group's outcome to ``record_group``, by the task its prompt
-    is tagged with. With ``keep_loops`` (a repetition penalty), the looping trajectories (a loop span or more in their
-    extra_fields' loop_spans) of a group the DAPO filter evicts outlive it, tagged LOOP_ONLY_TAG, and the next batch
-    takes them alone, in the room of as many fewer groups as their sessions fill (a rollout_n each, rounded up): the
-    trainer trains them on their loops' first tokens alone (PearTrainerMixin._penalize_loops). A checkpoint's resume
-    drops those that wait (verl's _reissue_inflight_prompts drops a trajectory without its prompt)."""
+    is tagged with. With ``loop_penalty`` (a repetition penalty), a looping trajectory (a loop span or more in its
+    extra_fields' loop_spans) fails for the training: the DAPO filter judges its group with its reward at 0
+    (_fail_loops), and the pass rates and the task sampler count the groups by the successes all the same. The looping
+    trajectories of a group the DAPO filter evicts then outlive it, tagged LOOP_ONLY_TAG, and the next batch takes them
+    alone, in the room of as many fewer groups as their sessions fill (a rollout_n each, rounded up): the trainer
+    trains them on their loops' onset windows alone (PearTrainerMixin._penalize_loops). A checkpoint's resume drops
+    those that wait (verl's _reissue_inflight_prompts drops a trajectory without its prompt)."""
 
     # the status of a restored prompt group that waits for room under the session cap, next to verl's own statuses
     QUEUED_STATUS = "queued"
@@ -35,15 +39,19 @@ class PearReplayBuffer(ReplayBufferAsync):
         max_inflight_sessions: int | None,
         max_inflight_sessions_by_tool: dict[str, int] | None,
         raise_run_fault: Callable[[], None],
-        keep_loops: bool,
+        loop_penalty: bool,
         **replay_buffer_kwargs,
     ) -> None:
         # set before the parent's constructor, which validates them (_validate_mode_config)
         self.rollout_n = rollout_n
-        self.keep_loops = keep_loops
+        self.loop_penalty = loop_penalty
         # the trajectories a checkpoint's transfer queue held, which the trainer sets as it resumes: one stored before
         # the agent loop recorded its loop spans has none
         self.restored_keys: set[str] = set()
+        # by uid, the successes of the sessions of a group the DAPO filter is about to judge (_fail_loops)
+        self._judged_successes: dict[str, list[float]] = defaultdict(list)
+        # the judged looping trajectories since the last sample, and those of them that succeeded: their rewards 0
+        self._zeroed_episode_n = self._zeroed_success_n = 0
         self._batch_loop_keys: list[str] = []  # the loop-only trajectories the batch being selected takes
         self._dropped_loop_n = 0  # those dropped since the last sample, past the batch's room
         self.max_inflight_sessions = max_inflight_sessions
@@ -71,10 +79,14 @@ class PearReplayBuffer(ReplayBufferAsync):
         # the training's: a validation takes every group it dispatched at once
         if partition_id != "val":
             metrics[f"{self._metrics_prefix(partition_id)}/ready_groups"] = self._ready_group_n
-        if self.keep_loops and partition_id != "val":
+        if self.loop_penalty and partition_id != "val":
+            prefix = f"{self._metrics_prefix(partition_id)}/repetition"
             # the loop-only trajectories past the room of the batches since the last sample (LOOP_ROOM_SHARE)
-            key = f"{self._metrics_prefix(partition_id)}/repetition/dropped_loop_only_rows"
-            metrics[key], self._dropped_loop_n = self._dropped_loop_n, 0
+            metrics[f"{prefix}/dropped_loop_only_rows"], self._dropped_loop_n = self._dropped_loop_n, 0
+            # the looping trajectories of the groups judged since the last sample, all failures for the training, and
+            # those of them that succeeded
+            metrics[f"{prefix}/zeroed_episodes"], self._zeroed_episode_n = self._zeroed_episode_n, 0
+            metrics[f"{prefix}/zeroed_successes"], self._zeroed_success_n = self._zeroed_success_n, 0
 
         return batch, metrics
 
@@ -87,7 +99,7 @@ class PearReplayBuffer(ReplayBufferAsync):
         # the loop-only trajectories, oldest first, up to the batch's room for them, in the room of the groups they
         # take; the selection leaves the groups they displace for a later batch
         self._batch_loop_keys = []
-        if self.keep_loops and partition_id != "val":
+        if self.loop_penalty and partition_id != "val":
             partition = self.partitions[partition_id]
             loop_keys = sorted(
                 (key for key, tag in partition.items() if tag.get(self.LOOP_ONLY_TAG)),
@@ -126,10 +138,51 @@ class PearReplayBuffer(ReplayBufferAsync):
     ) -> tuple[set[str], int, int, dict]:
         stale_uids, dapo_uids, failed_uids, _dapo_counts = eviction_reasons
         # the looping trajectories of the groups the DAPO filter alone evicts (a stale or failed group's go with it)
-        if self.keep_loops and partition_id != "val":
+        if self.loop_penalty and partition_id != "val":
             self._keep_loops(partition_id, dapo_uids - stale_uids - failed_uids)
 
         return super()._evict_terminal_groups(global_steps, partition_id, eviction_reasons)
+
+    def _dapo_filtered_keys(self, partition_id: str) -> tuple[set[str], Counter]:
+        if self.loop_penalty and partition_id != "val":
+            self._fail_loops(partition_id)
+
+        return super()._dapo_filtered_keys(partition_id)
+
+    def _fail_loops(self, partition_id: str) -> None:
+        """The training's failure of a looping trajectory, before the DAPO filter judges the groups finished since its
+        last pass (those it has not classified yet): a looping success's rm_scores are set to 0 in the transfer queue,
+        the reward the filter judges its group by (algorithm.filter_groups.metric=reward), GRPO's and the length
+        bonus's; its success (reward_extra_info) stays, which the group's pass rate and the task sampler count
+        (_on_group_judged). A group of successes some of which loop is mixed so; one whose sessions all fail or loop is
+        not. A trajectory a checkpoint's transfer queue held may come from an agent loop that recorded no loop spans: it
+        has none."""
+        uids = self.finished_keys[partition_id] - self._dapo_classification_cache[partition_id].keys()
+        keys = [key for key in self.partitions[partition_id] if key.split("_")[0] in uids]
+        if not keys:
+            return
+
+        data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["rm_scores", "extra_fields"])
+        rm_scores = data["rm_scores"].unbind()
+        zeroed_keys, zeroed_scores = [], []
+        for key, scores, fields in zip(keys, rm_scores, data.pop("extra_fields").tolist(), strict=True):
+            self._judged_successes[key.split("_")[0]].append(float(fields["reward_extra_info"]["success"]))
+            if "loop_spans" not in fields and key in self.restored_keys:
+                continue
+            if not fields["loop_spans"]:
+                continue
+            self._zeroed_episode_n += 1
+            if scores.sum() != 0.0:  # a success, judged here for the first time (a resume judges its groups again)
+                zeroed_keys.append(key)
+                zeroed_scores.append(torch.zeros_like(scores))
+        if not zeroed_keys:
+            return
+
+        self._zeroed_success_n += len(zeroed_keys)
+        fields = {"rm_scores": torch.nested.as_nested_tensor(zeroed_scores, layout=torch.jagged)}
+        tq.kv_batch_put(
+            keys=zeroed_keys, partition_id=partition_id, fields=TensorDict(fields, batch_size=len(zeroed_keys))
+        )
 
     def _keep_loops(self, partition_id: str, uids: set[str]) -> None:
         """Tags the looping trajectories of the groups ``uids`` LOOP_ONLY_TAG, in the transfer queue and here, so that
@@ -178,6 +231,10 @@ class PearReplayBuffer(ReplayBufferAsync):
             super()._track_prompt(partition_id, key, tag)
 
     def _on_group_judged(self, partition_id: str, uid: str, values: list[float]) -> None:
+        # under the repetition penalty the values are the rewards, a looping success's 0 (_fail_loops): the pass rates
+        # and the task sampler count the sessions' successes
+        if self.loop_penalty:
+            values = self._judged_successes.pop(uid)
         tool_selection = self.prompt_tool_selections[partition_id].get(uid)
         self._group_pass_rates[partition_id].append((float(np.mean(values)), tool_selection))
         # the training's groups alone are judged: a validation's never reach the task sampler

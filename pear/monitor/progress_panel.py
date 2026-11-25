@@ -37,7 +37,7 @@ from pear.utils.file_utils import write_text_atomically
 #                     error, else null}
 #   stats             null unless the tracker is running; else ProgressTracker.stats, the window of the step under way
 #                     (started, first_step, step, turns, finished, success, accept, judged, accept_groups, zero, one,
-#                     avg_at_n, end_reason, tasks, behavior: the rollout/grounding/*, rollout/move/*,
+#                     avg_at_n, end_reason, tasks, task_loops, behavior: the rollout/grounding/*, rollout/move/*,
 #                     rollout/think_cap/* and rollout/repetition/* metrics of the window so far, over every env class
 #                     and each of the tool config's (by_env/<class>/), each episode's turns and actions counted whole
 #                     in the window where it ended, so behind a per-policy-version analysis and its failures most:
@@ -235,6 +235,7 @@ class PanelView:
     TREND_POINTS = 16  # of that trend shown
     BAR_WIDTH = 40  # a bar's columns
     LABEL_WIDTH = 10  # a row label's columns
+    TOP_LOOP_TASKS = 5  # the tasks of the most looping episodes the loops row and the log line show
     FALLBACK_SIZE = (120, 24)  # columns and rows when the terminal does not report its size
 
     def __init__(self, target_trajectory_n: int, rollout_n: int, run_name: str, is_tty: bool) -> None:
@@ -323,6 +324,7 @@ class PanelView:
             tasks = stats["tasks"]
             task_texts = [f"{name} {tasks[name][1]}/{tasks[name][0]}" for name in sorted(tasks, key=self._natural_key)]
             yield [self._label("tasks"), ("  ".join(task_texts), "")]
+            yield [self._label("loops"), (self._task_loops(stats) or "none", "")]
 
         if not snapshot.known:
             yield [self._label("engines"), ("none discovered yet", self.DIM)]
@@ -376,6 +378,8 @@ class PanelView:
                 f"zero {stats['zero']} one {stats['one']}"
             )
             parts.append(" ".join(f"{k}={v}" for k, v in sorted(stats["end_reason"].items())))
+            if stats["task_loops"]:
+                parts.append(f"loops {self._task_loops(stats)}")
         parts.append(snapshot.line() if snapshot.known else "engines none yet")
 
         return " | ".join(parts)
@@ -390,6 +394,13 @@ class PanelView:
         inflight_text = f" · {driver.inflight_group_n} in flight" if driver.inflight_group_n else ""
 
         return driver.available_group_n, f"{driver.available_group_n}/{self.batch_groups} groups ready{inflight_text}"
+
+    def _task_loops(self, stats: dict[str, Any]) -> str:
+        """The TOP_LOOP_TASKS tasks with the most looping episodes of the window, ``<task> <episodes>`` each, the most
+        first."""
+        top = collections.Counter(stats["task_loops"]).most_common(self.TOP_LOOP_TASKS)
+
+        return "  ".join(f"{name} {count}" for name, count in top)
 
     def _label(self, name: str) -> tuple[str, str]:
         return f"{name:<{self.LABEL_WIDTH}}", self.DIM

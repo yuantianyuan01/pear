@@ -21,7 +21,7 @@ class RolloutWindows:
     episode alone. The sessions that a group restored from a checkpoint had stored (``restore``) come first, ended in
     an earlier launch, and count as no window's episodes."""
 
-    RECORD_KEYS = ("uid", "success", "end_reason", "task", "frames")  # what the window keeps of a record
+    RECORD_KEYS = ("uid", "success", "end_reason", "task", "frames", "loop_turns")  # what the window keeps of a record
 
     def __init__(self, rollout_n: int, env_classes: Sequence[EnvClassSpec]) -> None:
         self.rollout_n = rollout_n
@@ -56,9 +56,10 @@ class RolloutWindows:
             self.invalid_start_n += 1
 
     def stats(self) -> dict[str, Any]:
-        """The open window's episodes, their successes, end reasons and per-task counts ``[episodes, successes]``, those
-        whose frames file the storage refused (PearAgentLoop._write_frames), the groups first reported in it as
-        refused by their env (add_invalid_start); and
+        """The open window's episodes, their successes, end reasons and per-task counts ``[episodes, successes]``, the
+        episodes with a looping turn by task (task_loops: the tasks with one or more), those whose frames file the
+        storage refused (PearAgentLoop._write_frames), the groups first reported in it as refused by their env
+        (add_invalid_start); and
         the groups its episodes completed: those judged, those kept (mixed outcomes: what the DAPO filter keeps), those
         never or always solved and their mean pass rate (avg@n, None without a judged group); and its episodes'
         grounding and movement, as the metrics they are logged as (BehaviorWindow.metrics)."""
@@ -83,6 +84,7 @@ class RolloutWindows:
             counts = tasks.setdefault(record["task"], [0, 0])
             counts[0] += 1
             counts[1] += int(bool(record["success"]))
+        task_loops = collections.Counter(record["task"] for record in self.window if record["loop_turns"] > 0)
 
         return {
             "finished": len(self.window),
@@ -98,6 +100,7 @@ class RolloutWindows:
             "frames_write_failures": sum(1 for record in self.window if record["frames"] == "failed"),
             "invalid_starts": self.invalid_start_n,
             "tasks": tasks,
+            "task_loops": dict(task_loops),
             "behavior": self.behavior.metrics(),
         }
 

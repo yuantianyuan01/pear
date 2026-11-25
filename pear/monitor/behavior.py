@@ -42,8 +42,7 @@ import numpy as np
 #                                      with one such turn or more), both at 0 for an env class whose tool has no cap
 #   rollout/repetition/by_env/<class>/ each env class of the run's tool config: loop_episodes (its episodes with a
 #                                      looping turn or more), loop_turns and loop_tokens (the generated tokens of the
-#                                      loops, each from its onset to its end; a repetition penalty takes the first
-#                                      LOOP_PENALTY_TOKENS of each: pear.agent_loop.repetition)
+#                                      loops, each from its onset to its end: pear.agent_loop.repetition)
 # The env classes come from the run's tool config, whatever ended in the window: a class's counts (turns, actions,
 # capped_episodes, loop_*) are always there, at 0 when none of its turns or actions are in the window, and a ratio is
 # left out without its turns or actions (the first or the later turns, the successes' or the failures'), never at a

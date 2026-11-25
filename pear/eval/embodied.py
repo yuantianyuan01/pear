@@ -33,7 +33,7 @@ class EvaluationReplayBuffer(PearReplayBuffer):
     keeps the uids of the groups its last sample handed over, and which of them failed."""
 
     def __init__(self, **replay_buffer_kwargs) -> None:
-        super().__init__(keep_loops=False, **replay_buffer_kwargs)  # an evaluation trains on nothing
+        super().__init__(loop_penalty=False, **replay_buffer_kwargs)  # an evaluation trains on nothing
         self.sampled_uids: list[str] = []  # the groups of the last sample
         self.failed_uids: set[str] = set()  # those of them that failed
 

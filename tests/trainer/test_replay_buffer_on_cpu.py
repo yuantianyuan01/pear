@@ -47,7 +47,7 @@ def _replay_buffer(refill_fn, rollout_n: int, **arguments) -> PearReplayBuffer:
             "max_inflight_sessions": None,
             "max_inflight_sessions_by_tool": None,
             "raise_run_fault": lambda: None,  # a rollout without a fault
-            "keep_loops": False,  # no repetition penalty
+            "loop_penalty": False,  # no repetition penalty
             **arguments,
         }
     )

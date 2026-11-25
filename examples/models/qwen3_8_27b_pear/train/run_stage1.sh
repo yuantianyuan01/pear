@@ -44,9 +44,11 @@ DUMP_FRACTION=${DUMP_FRACTION:-0}
 # stay 0, and the DAPO filter and every success metric still go by success (pear/configs/training.yaml, length_bonus).
 # Applied per step: rollout/length_bonus/{mean,min,max,groups}. A number from 0 (off) to 0.5
 LENGTH_BONUS=${LENGTH_BONUS:-0}
-# a of the repetition penalty: the first 1024 tokens of a turn's loop, from its onset, get the advantage -a; the
-# episode's other tokens and its reward stay; a looping episode of a group the DAPO filter evicts trains on those
-# alone (pear/configs/training.yaml, repetition_penalty). Counted per step: rollout/repetition/*. A number, 0: off
+# a of the repetition penalty: an episode with a looping turn fails for GRPO and the DAPO filter (its reward 0, its
+# success the env's for every success metric), the 128 tokens around each loop's onset get the advantage -a and its
+# tokens after them leave the loss; a looping episode of a group the DAPO filter evicts trains on its onsets alone
+# (pear/configs/training.yaml, repetition_penalty). Counted per step: rollout/repetition/*, training/repetition/*. A
+# number, 0: off
 REPETITION_PENALTY=${REPETITION_PENALTY:-0}
 # every episode's camera frames as the model saw them turn by turn, training's and validation's, one file per episode
 # in RUN/frames/<UTC hour>/<episode uid>.zip (JPEG q90: ~1.7 MiB per LIBERO episode, ~3 GB per step); false: none

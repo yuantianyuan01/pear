@@ -81,7 +81,7 @@ class PearAgentLoop(ToolAgentLoop):
         self.turns: list[dict[str, Any]] = []
         self.turn_coords: list[int] = []  # the pixel coordinates in each turn's thinking (pear.monitor.behavior)
         # the response's tokens of each loop of the turns, from its onset to its end, as [start, end) positions in the
-        # response (pear.agent_loop.repetition), whose first ones the trainer's repetition penalty takes
+        # response (pear.agent_loop.repetition), which the trainer's repetition penalty reads
         self.loop_spans: list[list[int]] = []
         # the content of each observation the model read, its user turns' in order (the initial one first): turn k
         # answered the k-th; the frames file's (references to the conversation's own blocks, no copies of the frames)
@@ -172,7 +172,7 @@ class PearAgentLoop(ToolAgentLoop):
             "thinking": [turn["think_tokens"] for turn in self.turns],
         }
         # the loops' spans in the response, each from its onset to its end, which the trainer's repetition penalty
-        # takes (PearTrainerMixin._penalize_loops)
+        # reads (PearReplayBuffer._fail_loops, PearTrainerMixin._penalize_loops)
         output.extra_fields["loop_spans"] = self.loop_spans
 
         # the episode's end on this host's clock, with its zone: a resumed run plays again the sessions that ended after
@@ -461,8 +461,7 @@ class PearAgentLoop(ToolAgentLoop):
         turn_start = len(agent_data.response_mask) - len(token_ids)  # the turn's first position in the response
         generated = np.asarray(agent_data.response_mask[turn_start:]) == 1
         # the loops in them (thinking and answer): each from the first token of its repeats to its last, in the
-        # response's positions; a repetition penalty takes the first LOOP_PENALTY_TOKENS generated tokens of each, none
-        # of the turn's recovery and action after them
+        # response's positions, none of the turn's recovery and action after them
         spans = await self.loop.run_in_executor(None, loop_spans, token_ids[generated])
         positions = turn_start + np.flatnonzero(generated)  # of the generated tokens, in the response
         self.loop_spans += [[int(positions[start]), int(positions[end - 1]) + 1] for start, end in spans]

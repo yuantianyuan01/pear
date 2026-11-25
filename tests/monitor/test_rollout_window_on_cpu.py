@@ -11,9 +11,11 @@ ROLLOUT_N = 2  # the episodes of a prompt group
 ENV_CLASSES = [EnvClassSpec.of(LiberoEnv)]  # the run's tool config's
 
 
-def ended(uid: str, success: bool, end_reason: str = "env", task: str = "task_1", frames: str = "saved") -> dict:
-    """An episode's record as PearAgentLoop.run reports it: its EPISODE_END record, its turns and actions none
-    (test_behavior_on_cpu.py has their metrics)."""
+def ended(
+    uid: str, success: bool, end_reason: str = "env", task: str = "task_1", frames: str = "saved", loops: int = 0
+) -> dict:
+    """An episode's record as PearAgentLoop.run reports it: its EPISODE_END record, its turns and actions none but its
+    ``loops`` looping turns of 1000 loop tokens each (test_behavior_on_cpu.py has their metrics)."""
     return {
         "env": {"task_id": 1},
         "env_class": "LiberoEnv",
@@ -29,11 +31,11 @@ def ended(uid: str, success: bool, end_reason: str = "env", task: str = "task_1"
         "validation": False,
         "ended_at": "2026-11-19T21:27:04.049000+08:00",
         "frames": frames,
-        "turn_coords": [],
+        "turn_coords": [0] * loops,
         "moves": [],
         "capped_turns": 0,
-        "loop_turns": 0,
-        "loop_tokens": 0,
+        "loop_turns": loops,
+        "loop_tokens": 1000 * loops,
     }
 
 
@@ -88,6 +90,20 @@ def test_a_window_counts_its_own_episodes_end_reasons_and_tasks():
     assert (first["finished"], first["success"]) == (4, 2)
     assert first["end_reason"] == {"env": 2, "parse": 1, "budget": 1}
     assert second["tasks"] == {"task_2": [1, 1], "task_1": [2, 0]}
+    assert [window["task_loops"] for window in windows()] == [{}, {}, {}]
+
+
+def test_a_window_counts_its_looping_episodes_by_task():
+    records = [
+        ended("a", True, task="task_1", loops=2),
+        ended("a", False, task="task_1", loops=1),
+        ended("b", True, task="task_2"),
+        ended("b", False, task="task_2", loops=1),
+        ended("c", True, task="task_3"),
+    ]
+
+    # episodes, not turns: task_1's two of three looping turns; a task without a looping episode has none
+    assert window_stats(records, 0, ROLLOUT_N, {}, ENV_CLASSES)["task_loops"] == {"task_1": 2, "task_2": 1}
 
 
 def test_a_window_counts_its_episodes_whose_frames_file_the_storage_refused():
@@ -230,6 +246,7 @@ def by_definition(records: list[dict], window_start: int, rollout_n: int, prior_
         "frames_write_failures": sum(1 for record in window if record["frames"] == "failed"),
         "invalid_starts": 0,  # the records' groups: each played its start (add_invalid_start has the refused ones)
         "tasks": tasks,
+        "task_loops": {},  # of episodes without a looping turn
         # of episodes without a turn: the counts of the run's env class alone
         "behavior": {
             "rollout/grounding/by_env/LiberoEnv/turns": 0,
