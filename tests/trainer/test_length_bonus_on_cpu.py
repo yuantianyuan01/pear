@@ -46,6 +46,7 @@ def _trainer(
             "actor_rollout_ref": {"rollout": {"n": N}},
         }
     )
+    trainer.global_steps = 2  # the step that trains the batch the replay buffer samples at 1: its rows' staleness 0
     return trainer
 
 
@@ -223,7 +224,14 @@ def _put_sessions(partition_id: str, uid: str, sessions: list[tuple[float, int]]
     for session_id in session_ids:
         success, generated = sessions[session_id]
         fields = {"uid": uid, **_trajectory(success, generated)}
-        tag = {"status": "success", "global_steps": 1, "seq_len": generated, "min_global_steps": 1}
+        # the policy versions of its first and last token, as verl's agent loop tags a trajectory (agent_loop_tq)
+        tag = {
+            "status": "success",
+            "global_steps": 1,
+            "seq_len": generated,
+            "min_global_steps": 1,
+            "max_global_steps": 1,
+        }
         tq.kv_batch_put(
             keys=[f"{uid}_{session_id}_0"],
             partition_id=partition_id,

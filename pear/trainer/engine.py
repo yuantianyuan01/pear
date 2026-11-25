@@ -8,6 +8,7 @@ from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
 from torch.optim.adam import _multi_tensor_adam
 
+from pear.trainer import staleness
 from verl.trainer.config import CheckpointConfig
 from verl.utils import tensordict_utils as tu
 from verl.utils.import_utils import load_class_from_fqn
@@ -135,6 +136,14 @@ class PearFSDPEngine(FSDPEngineWithLMHead):
                 model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
 
         return model_output
+
+    def forward_step(self, micro_batch: TensorDict, loss_function: Callable, forward_only: bool) -> tuple[Any, dict]:
+        loss, output = super().forward_step(micro_batch, loss_function, forward_only)
+        # an update's micro-batch whose rows the trainer tagged with their staleness: ppo_kl's sums by staleness
+        if not forward_only and staleness.FIELD in micro_batch.keys():
+            output["metrics"].update(staleness.bucket_sums(output["model_output"]["log_probs"], micro_batch))
+
+        return loss, output
 
     def _optimizer_update(self) -> None:
         if self.streamed_adamw is not None and self.streamed_adamw.is_ready():

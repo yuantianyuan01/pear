@@ -51,6 +51,7 @@ def _trainer(penalty: float) -> PearColocateTrainer:
         }
     )
     trainer._restored_keys = set()
+    trainer.global_steps = len(GROUPS)  # the step that samples the batch (_sample)
     return trainer
 
 
@@ -73,7 +74,8 @@ def _put(partition_id: str, key: str, success: float, generated: int, extra_fiel
         "rm_scores": rm_scores,
         "extra_fields": extra_fields,
     }
-    tag = {"status": "success", "global_steps": 1, "seq_len": generated, "min_global_steps": 1}
+    # the policy versions of its first and last token, as verl's agent loop tags a trajectory (agent_loop_tq)
+    tag = {"status": "success", "global_steps": 1, "seq_len": generated, "min_global_steps": 1, "max_global_steps": 1}
     tq.kv_batch_put(keys=[key], partition_id=partition_id, fields=tu.list_of_dict_to_tensordict([fields]), tags=[tag])
 
 
@@ -220,7 +222,10 @@ def test_off_the_trainer_keeps_grpo_s_advantages_and_reads_no_loop_span(monkeypa
         raise AssertionError("no penalty when off")
 
     trainer._penalize_loops = penalize
+    tagged = []  # the rows' staleness, tagged whether the penalty is on or off (pear.trainer.staleness)
+    trainer._tag_staleness = tagged.append
     metrics = {}
 
     assert trainer._compute_advantage("the batch", metrics) == "the batch"
     assert metrics == {}
+    assert tagged == ["the batch"]
