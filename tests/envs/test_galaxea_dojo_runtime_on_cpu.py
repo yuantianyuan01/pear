@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
 import pickle
 import socket
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -54,6 +57,12 @@ class Setup:
         monkeypatch.setenv("GALAXEA_DOJO_LOCAL_DIR", str(tmp_path / "local"))
         monkeypatch.setenv("PATH", "/usr/bin")
         self.local_dir = tmp_path / "local" / "gpu1"  # in the node's local directory, named by the server's GPU
+        # the machine's two GPUs as the driver lists them, by PCI bus id, with device minors unlike their indices
+        gpus = tmp_path / "nvidia_gpus"
+        for bus, minor in [("0000:63:00.0", 4), ("0000:67:00.0", 2)]:
+            (gpus / bus).mkdir(parents=True)
+            (gpus / bus / "information").write_text(f"Model: \t\t NVIDIA B20Z\nDevice Minor: \t {minor}\n")
+        monkeypatch.setattr(GalaxeaDojoProcesses, "NVIDIA_GPUS_DIR", gpus)
         self.warm_ups: list[SimulatorProcess] = []
         self.requests: list[dict] = []
         self.replies: list[dict] = []
@@ -112,8 +121,9 @@ def test_a_server_warms_up_every_action_mode_on_its_gpu_by_index_before_any_proc
         for request in ({"op": "warm", "env_args": env_args}, {"op": "step", "action": hold})
     ]
     for warm_up in setup.warm_ups:
+        # (rtx) it opens GPU 1's device file alone, which CUDA then numbers 0
         assert (
-            warm_up.variables["CUDA_VISIBLE_DEVICES"] == "1" and warm_up.variables["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+            warm_up.variables["CUDA_VISIBLE_DEVICES"] == "0" and warm_up.variables["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
         )
         assert "CUDA_MPS_PIPE_DIRECTORY" not in warm_up.variables
     assert FakeMps.started  # the processes' daemons only after the warm-up
@@ -136,6 +146,36 @@ def test_every_rtx_process_starts_from_its_own_copy_of_the_warm_up_s_shader_cach
     assert all((cache / "GLCache" / "pipelines.bin").read_bytes() == b"compiled" for cache in caches)
 
 
+def test_an_rtx_process_opens_the_device_file_of_its_own_gpu_alone(setup):
+    processes, _ = GalaxeaDojoFrankaEnv.setup_env(setup.context)
+
+    shim = setup.local_dir / "nvidia_one_gpu.so"
+    for process in [*setup.warm_ups, processes[0], processes[17]]:
+        assert process.variables["LD_PRELOAD"] == str(shim)
+        assert process.variables["GALAXEA_DOJO_NVIDIA_MINOR"] == "2"  # GPU 1's: the second GPU by PCI bus id
+    # the compiled shim refuses another GPU's device file and leaves the open of its own GPU's and the driver's control
+    # files to the system (they exist on a GPU machine only)
+    probe = (
+        "import errno, os, sys\n"
+        "for path in sys.argv[1:]:\n"
+        "    try:\n"
+        "        os.close(os.open(path, os.O_RDWR))\n"
+        "        print(path, 'opened')\n"
+        "    except OSError as exc:\n"
+        "        print(path, errno.errorcode[exc.errno])\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe, "/dev/nvidia7", "/dev/nvidia2", "/dev/nvidiactl"],
+        env={**os.environ, "LD_PRELOAD": str(shim), "GALAXEA_DOJO_NVIDIA_MINOR": "2"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    outcomes = dict(line.split() for line in result.stdout.splitlines())
+    assert outcomes["/dev/nvidia7"] == "EPERM"
+    assert outcomes["/dev/nvidia2"] in ("opened", "ENOENT") and outcomes["/dev/nvidiactl"] in ("opened", "ENOENT")
+
+
 def test_a_renderer_the_env_class_has_not_fails_the_server(setup):
     setup.context.config["renderer"] = "rtx-pt"
 
@@ -150,6 +190,8 @@ def test_the_warp_renderer_runs_galaxea_dojo_s_checkout_alone_on_the_path(setup)
     assert processes[0].variables["PYTHONPATH"] == f"{REPO}:{setup.root}"
     assert processes[0].variables["GALAXEA_DOJO_RENDERER"] == "warp"
     assert "OVRTX_SHADER_CACHE_PATH" not in processes[0].variables  # no driver shader cache of its own
+    assert "LD_PRELOAD" not in processes[0].variables  # nor the one-GPU shim, which is for the rtx renderer
+    assert setup.warm_ups[0].variables["CUDA_VISIBLE_DEVICES"] == "1"  # its warm-up sees every GPU: GPU 1 by index
     assert FakeMps.started == [1, 1]  # a warp process opens one MPS client: 32 processes a daemon
     assert processes[33].variables["CUDA_MPS_PIPE_DIRECTORY"].endswith("-g1-1")
 

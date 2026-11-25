@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import os
 import pickle
+import re
 import shutil
 import socket
+import subprocess
 import time
 from pathlib import Path
 
@@ -18,7 +20,7 @@ class GalaxeaDojoProcesses:
     """A server's simulator processes (GalaxeaDojoEnv.setup_env), set up from its tool config and the GALAXEA_DOJO_*
     variables of its machine: each runs galaxea_dojo's checkout in its Python, sharing the server's Warp kernel cache
     (filled by its warm-up) and its GPUs' MPS daemons; under rtx each has a driver shader cache of its own, a copy of
-    the warm-up's."""
+    the warm-up's, and opens its own GPU's device file alone."""
 
     MAX_CONCURRENT_START_N = 8  # the processes of a server that may be starting at once
     # the processes of one MPS daemon, by renderer: its MPS server takes 48 client contexts ("Maximum number of clients
@@ -34,6 +36,14 @@ class GalaxeaDojoProcesses:
     # minutes, on copies of it: all 32 in 105 s). A process starts again only after its last start ended, so it never
     # meets itself on its cache
     RTX_SHADER_CACHE_DIR_NAME = "rtx_shader_cache"
+    # an rtx process opens its own GPU's device file alone: the NVIDIA driver's Vulkan otherwise opens every GPU of the
+    # machine and keeps objects on each, and the driver serializes the calls of all of a machine's processes on one
+    # lock (its RM API lock, the GPUs' firmware RPCs under it): 256 rtx processes of a machine opening 64 at once
+    # waited on it, a median 267 s from a process's start to its renderer's devices (4 s on a quiet machine), and 154
+    # of the 256 opened in 20 minutes. The shim, compiled at the server's setup and preloaded, refuses the other GPUs'
+    # files as a device cgroup granting one GPU does
+    NVIDIA_ONE_GPU_SHIM = Path(__file__).with_name("nvidia_one_gpu.c")
+    NVIDIA_GPUS_DIR = Path("/proc/driver/nvidia/gpus")  # the driver's facts of each GPU, by its PCI bus id
     OMP_THREAD_N = 1  # a process's OpenMP threads
     # a process's OpenUSD (pxr.Work) threads: unset, its TBB pool takes every core of the machine (179 workers on 180
     # cores) and spins between USD's small tasks, 85-90% of a build's CPU (a Microwave build alone: warp 152 CPU s, 13
@@ -67,6 +77,11 @@ class GalaxeaDojoProcesses:
                     f"{site}/ovrtx, the rtx renderer's: make it with scripts/galaxea_dojo_rtx_site.sh"
                 )
             self.python_path = f"{site}:{self.root}"
+            # the GPUs' device minors by their index in NVML's order (the GPU ids'), which is their PCI bus ids' order
+            self.gpu_minors = [
+                re.search(r"Device Minor:\s*(\d+)", (bus / "information").read_text()).group(1)
+                for bus in sorted(self.NVIDIA_GPUS_DIR.iterdir())
+            ]
         self.host = socket.gethostname().split(".")[0]
         # the server's caches on the machine's own disk, named by its GPUs: a server started on them later clears what
         # this one leaves
@@ -85,6 +100,11 @@ class GalaxeaDojoProcesses:
         (self.local_dir / self.WARP_CACHE_DIR_NAME).mkdir(parents=True)
         if self.renderer == "rtx":
             (self.local_dir / self.RTX_SHADER_CACHE_DIR_NAME / "warm-up").mkdir(parents=True)
+            subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-O2", "-o", str(self.local_dir / "nvidia_one_gpu.so"),
+                 str(self.NVIDIA_ONE_GPU_SHIM), "-ldl"],
+                check=True,
+            )
         # where galaxea_dojo writes its run records: the checkout's outputs/, or the machine's directory it links to
         (self.root / "outputs").resolve().mkdir(parents=True, exist_ok=True)
         self._warm_up()
@@ -98,12 +118,13 @@ class GalaxeaDojoProcesses:
             if name in os.environ and os.environ[name] != value:
                 raise ValueError(f"{name}={os.environ[name]} in the environment: the simulators run with {value}")
 
-        return {
+        variables = {
             **self.PINNED_VARIABLES,
             **(mps_daemon.variables() if mps_daemon else os.environ),
             # the GPU by its index in NVML's order, which Ray's GPU ids follow (Warp finds no device by a GPU's UUID); a
-            # daemon's MPS server exposes its one GPU as device 0
-            "CUDA_VISIBLE_DEVICES": "0" if mps_daemon else str(gpu),
+            # daemon's MPS server exposes its one GPU as device 0, and so does the driver to an rtx process, which opens
+            # its GPU's device file alone (CUDA numbers the GPUs it can open)
+            "CUDA_VISIBLE_DEVICES": "0" if mps_daemon or self.renderer == "rtx" else str(gpu),
             "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
             "WARP_CACHE_PATH": str(self.local_dir / self.WARP_CACHE_DIR_NAME),
             # the Python's environment first: its tools (ninja among them) as its own
@@ -117,6 +138,10 @@ class GalaxeaDojoProcesses:
             # processes of a machine would contend for and one killed in its build would leave behind
             "GIT_OPTIONAL_LOCKS": "0",
         }
+        if self.renderer == "rtx":
+            variables["LD_PRELOAD"] = str(self.local_dir / "nvidia_one_gpu.so")
+            variables["GALAXEA_DOJO_NVIDIA_MINOR"] = self.gpu_minors[gpu]
+        return variables
 
     def _warm_up(self) -> None:
         """Fills the server's Warp kernel cache in processes of its own on the server's first GPU: each builds one of
