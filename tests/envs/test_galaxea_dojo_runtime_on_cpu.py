@@ -13,7 +13,7 @@ from pear.sim.process import SimulatorProcess
 from pear.sim.schemas import ServerContext
 from repository import REPO
 
-PROCESSES_PER_GPU = 40  # a server's processes in the tests' tool config: two MPS daemons' worth
+PROCESSES_PER_GPU = 40  # a server's processes in the tests' tool config: three rtx MPS daemons' worth, two warp ones'
 
 
 class FakeMps:
@@ -80,8 +80,8 @@ def test_every_process_runs_galaxea_dojo_s_python_on_its_gpu_behind_its_gpu_s_mp
     host = socket.gethostname().split(".")[0]
     assert [process.name for process in processes] == [f"{host}-g1-p{number}" for number in range(PROCESSES_PER_GPU)]
     assert max_concurrent_start_n == GalaxeaDojoProcesses.MAX_CONCURRENT_START_N
-    assert FakeMps.started == [1, 1]  # PROCESSES_PER_MPS_DAEMON a daemon
-    process = processes[33]  # the second daemon's second process
+    assert FakeMps.started == [1, 1, 1]  # an rtx process opens two MPS clients: 16 processes a daemon
+    process = processes[17]  # the second daemon's second process
     assert (
         process.command[0] == str(setup.python)
         and process.command[-1] == "pear.envs.galaxea_dojo.env.GalaxeaDojoFrankaEnv"
@@ -132,6 +132,8 @@ def test_the_warp_renderer_runs_galaxea_dojo_s_checkout_alone_on_the_path(setup)
 
     assert processes[0].variables["PYTHONPATH"] == f"{REPO}:{setup.root}"
     assert processes[0].variables["GALAXEA_DOJO_RENDERER"] == "warp"
+    assert FakeMps.started == [1, 1]  # a warp process opens one MPS client: 32 processes a daemon
+    assert processes[33].variables["CUDA_MPS_PIPE_DIRECTORY"].endswith("-g1-1")
 
 
 def test_the_rtx_renderer_without_its_ovrtx_fails_the_server(setup):

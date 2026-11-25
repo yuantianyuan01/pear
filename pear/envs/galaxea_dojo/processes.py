@@ -20,7 +20,11 @@ class GalaxeaDojoProcesses:
     (filled by its warm-up) and its GPUs' MPS daemons."""
 
     MAX_CONCURRENT_START_N = 8  # the processes of a server that may be starting at once
-    PROCESSES_PER_MPS_DAEMON = 32  # a daemon's MPS server takes 48 client contexts, and a process opens one
+    # the processes of one MPS daemon, by renderer: its MPS server takes 48 client contexts ("Maximum number of clients
+    # (48) reached" refuses the next), a warp process opens one and an rtx process two (its renderer's, compute and
+    # graphics, besides the simulation's); 32 contexts a daemon leave room for the processes a server restarts after
+    # their episodes, whose new contexts may come before the old ones are gone
+    PROCESSES_PER_MPS_DAEMON = {"warp": 32, "rtx": 16}
     WARP_CACHE_DIR_NAME = "warp"  # the server's Warp kernel cache (WARP_CACHE_PATH)
     OMP_THREAD_N = 1  # a process's OpenMP threads
     # a process's OpenUSD (pxr.Work) threads: unset, its TBB pool takes every core of the machine (179 workers on 180
@@ -142,12 +146,12 @@ class GalaxeaDojoProcesses:
 
     def _processes(self) -> list[SimulatorProcess]:
         """The server's processes, its GPUs' MPS daemons started for them."""
-        processes = []
+        processes, per_daemon = [], self.PROCESSES_PER_MPS_DAEMON[self.renderer]
         for gpu in self.context.gpu_ids:
             for number in range(self.processes_per_gpu):
                 # without MPS the GPU time-slices among the processes' contexts and every control step waits its turn
-                if number % self.PROCESSES_PER_MPS_DAEMON == 0:
-                    label = f"{self.host}-g{gpu}-{number // self.PROCESSES_PER_MPS_DAEMON}"
+                if number % per_daemon == 0:
+                    label = f"{self.host}-g{gpu}-{number // per_daemon}"
                     mps_daemon = MPSDaemon(
                         self.local_dir / "mps" / label, self.context.log_dir / f"mps-{label}.log", gpu
                     )
