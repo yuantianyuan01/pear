@@ -1,0 +1,732 @@
+{
+  "env_class": "pear.envs.galaxea_dojo.env.GalaxeaDojoFrankaEnv",
+  "data_source": "task",
+  "env": [
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
+        "move"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0,19,33,46"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
+        "rotate"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "3,12,34,44"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
+        "offset"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "2,23,32,49"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
+        "offset_above"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "1,17,34,44"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
+        "grip_move"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0,21,35,49"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
+        "grip_rotate"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "4,22,36,37"
+    },
+    {
+      "task": [
+        "Appliance-TableLamp-v0"
+      ],
+      "reset_point": [
+        "episode_start"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0,21,29,48"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "subtask": [
+        "insert"
+      ],
+      "seed": "5,10,13,22"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "subtask": [
+        "extract"
+      ],
+      "seed": "0,7,14,21"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "profile": [
+        "usb_c"
+      ],
+      "seed": "2,4,6,10"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "profile": [
+        "hdmi"
+      ],
+      "seed": "1,5,7,11"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "profile": [
+        "audio_35mm"
+      ],
+      "seed": "1,3,7,11"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "profile": [
+        "usb_a"
+      ],
+      "seed": "2,5,7,10"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "power_profile": [
+        "gb_2p"
+      ],
+      "seed": "1,3,8,10"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "power_profile": [
+        "gb_3p"
+      ],
+      "seed": "0,3,7,10"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "power_profile": [
+        "nema_1_15"
+      ],
+      "seed": "0,5,7,9"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "power_profile": [
+        "nema_5_15"
+      ],
+      "seed": "2,5,8,9"
+    },
+    {
+      "task": [
+        "Assembly-NIST-Single-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "task_mode": [
+        "assemble"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "2,9,12,18"
+    },
+    {
+      "task": [
+        "Assembly-NIST-Single-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "task_mode": [
+        "disassemble"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0,10,17,21"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_grasp"
+      ],
+      "mode": [
+        "move"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "11,21"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_grasp"
+      ],
+      "mode": [
+        "rotate"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "2,22"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_grasp"
+      ],
+      "mode": [
+        "offset"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "5,22"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_grasp"
+      ],
+      "mode": [
+        "offset_above"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "11,22"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "grasped"
+      ],
+      "mode": [
+        "move"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "7,16"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "grasped"
+      ],
+      "mode": [
+        "rotate"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "7,22"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "grasped"
+      ],
+      "mode": [
+        "offset"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "4,12"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "grasped"
+      ],
+      "mode": [
+        "offset_above"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "11,12"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_place"
+      ],
+      "mode": [
+        "move"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "2,13"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_place"
+      ],
+      "mode": [
+        "rotate"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "5,12"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_place"
+      ],
+      "mode": [
+        "offset"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "4,21"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_place"
+      ],
+      "mode": [
+        "offset_above"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "5,16"
+    },
+    {
+      "task": [
+        "Appliance-Toaster-v0"
+      ],
+      "reset_point": [
+        "pre_serve"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "6,18"
+    },
+    {
+      "task": [
+        "Appliance-AirFryer-v0"
+      ],
+      "reset_point": [
+        "pre_reclose"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0,7"
+    },
+    {
+      "task": [
+        "Appliance-Microwave-v0"
+      ],
+      "reset_point": [
+        "pre_reclose"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "5,7"
+    },
+    {
+      "task": [
+        "Appliance-Oven-v0"
+      ],
+      "reset_point": [
+        "pre_reclose"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "2,9"
+    },
+    {
+      "task": [
+        "Appliance-RiceCooker-v0"
+      ],
+      "reset_point": [
+        "pre_reclose"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "3,9"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "pre_grasp"
+      ],
+      "subtask": [
+        "insert"
+      ],
+      "seed": "5,10"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "pre_grasp"
+      ],
+      "subtask": [
+        "extract"
+      ],
+      "seed": "0,6"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "pre_plugin"
+      ],
+      "subtask": [
+        "insert"
+      ],
+      "seed": "4,5"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "pre_plugin"
+      ],
+      "subtask": [
+        "extract"
+      ],
+      "seed": "4,11"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "engaged"
+      ],
+      "subtask": [
+        "insert"
+      ],
+      "seed": "1,11"
+    },
+    {
+      "task": [
+        "Connector-RJ45-v0"
+      ],
+      "reset_point": [
+        "engaged"
+      ],
+      "subtask": [
+        "extract"
+      ],
+      "seed": "1,11"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
+        "pre_grasp"
+      ],
+      "profile": [
+        "usb_c"
+      ],
+      "seed": "1,5"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
+        "pre_plugin"
+      ],
+      "profile": [
+        "usb_c"
+      ],
+      "seed": "1,3"
+    },
+    {
+      "task": [
+        "Connector-IO-v0"
+      ],
+      "reset_point": [
+        "engaged"
+      ],
+      "profile": [
+        "usb_c"
+      ],
+      "seed": "0,4"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "pre_grasp"
+      ],
+      "power_profile": [
+        "gb_2p"
+      ],
+      "seed": "2,5"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "pre_plugin"
+      ],
+      "power_profile": [
+        "gb_2p"
+      ],
+      "seed": "0,3"
+    },
+    {
+      "task": [
+        "Connector-PowerPlug-v0"
+      ],
+      "reset_point": [
+        "engaged"
+      ],
+      "power_profile": [
+        "gb_2p"
+      ],
+      "seed": "0,3"
+    },
+    {
+      "task": [
+        "Assembly-NIST-Single-v0"
+      ],
+      "reset_point": [
+        "pre_grasp"
+      ],
+      "task_mode": [
+        "assemble"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "2,10"
+    },
+    {
+      "task": [
+        "Assembly-NIST-Single-v0"
+      ],
+      "reset_point": [
+        "pre_grasp"
+      ],
+      "task_mode": [
+        "disassemble"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0,10"
+    },
+    {
+      "task": [
+        "Assembly-NIST-Single-v0"
+      ],
+      "reset_point": [
+        "pre_engage"
+      ],
+      "task_mode": [
+        "assemble"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0,6"
+    },
+    {
+      "task": [
+        "Assembly-NIST-Single-v0"
+      ],
+      "reset_point": [
+        "pre_engage"
+      ],
+      "task_mode": [
+        "disassemble"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0,10"
+    },
+    {
+      "task": [
+        "Assembly-NIST-Single-v0"
+      ],
+      "reset_point": [
+        "near_goal"
+      ],
+      "task_mode": [
+        "assemble"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "3,9"
+    },
+    {
+      "task": [
+        "Assembly-NIST-Single-v0"
+      ],
+      "reset_point": [
+        "near_goal"
+      ],
+      "task_mode": [
+        "disassemble"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "4,6"
+    }
+  ]
+}
