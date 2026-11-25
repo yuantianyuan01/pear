@@ -271,7 +271,7 @@ def test_a_staged_start_without_a_note_is_refused_before_its_scene_is_built(gala
     assert galaxea_dojo.made is None
 
 
-@pytest.mark.parametrize("pool", ["franka_all", "franka_val", "franka_val4", "franka_trainval4"])
+@pytest.mark.parametrize("pool", ["franka_all", "franka_val", "franka_val4", "franka_trainval4", "franka_noconn", "franka_val4_noconn"])
 def test_every_staged_start_of_a_franka_pool_has_one_sentence_after_its_instruction(pool):
     episode_file = json.loads((Path(galaxea_dojo_env.__file__).with_name("configs") / f"{pool}.json").read_text())
     notes = {}
