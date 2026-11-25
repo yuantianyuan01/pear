@@ -129,6 +129,7 @@ TRAINING_OVERRIDES = [
     "trainer.test_freq=-1",
     "trainer.save_freq=1",
     "trainer.max_actor_ckpt_to_keep=2",
+    "+trainer.keep_ckpt_every=null",
     "trainer.v1.separate_async.num_warmup_batches=0",
     "trainer.v1.colocate_async.num_warmup_batches=0",
 ]

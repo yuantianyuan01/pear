@@ -66,6 +66,11 @@ trainer:
   # by the next save
   save_freq: 1
   max_actor_ckpt_to_keep: 2
+  # every N-th step's checkpoint kept for good, for a rollback: a saved step that N divides is never pruned and takes
+  # no place among the max_actor_ckpt_to_keep latest, which stay the latest of the other steps, a resume's too. Its
+  # transfer_queue/ goes once the next checkpoint is complete: a rollback to it drops the prompt groups in flight
+  # (resume_mode=resume_path, resume_from_path=<ckpt>/global_step_<k>). null: none kept
+  keep_ckpt_every: null
   v1:
     separate_async:
       num_warmup_batches: 0
