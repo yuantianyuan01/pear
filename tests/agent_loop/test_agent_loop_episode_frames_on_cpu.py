@@ -3,6 +3,7 @@ import datetime
 import io
 import json
 import logging
+import pathlib
 import types
 import zipfile
 
@@ -388,6 +389,14 @@ def test_a_trajectory_restarted_mid_way_keeps_the_frames_of_its_last_episode_alo
     assert frames == [encoded(frame) for frame in tool.frames[len(LIBERO_LIKE.CAMERAS) :]]
 
 
+class NoVideoTool(FramedTool):
+    """A tool whose steps' results carry the video key without a video (None)."""
+
+    async def step(self, episode: Episode, action: dict) -> tuple[list[dict] | None, dict]:
+        content, result = await super().step(episode, action)
+        return content, {**result, "video": None}
+
+
 class VideoTool(FramedTool):
     """A tool of a family whose steps record their control steps' frames: each step's result carries its call's video
     (mp4 bytes, here a distinct stand-in per call), its open's none."""
@@ -449,3 +458,32 @@ def test_a_step_video_that_is_not_mp4_bytes_is_the_family_s_error(monkeypatch, t
 
     with pytest.raises(TypeError, match="not mp4 bytes"):
         harness.run()
+
+
+def test_a_step_whose_video_is_none_has_none_in_the_frames_file(monkeypatch, tmp_path):
+    # galaxea_dojo's call whose first control step ended the episode: no frame of its own scene to record
+    harness = FramesHarness(monkeypatch, tmp_path, NoVideoTool(LIBERO_LIKE))
+
+    harness.run()
+
+    [path] = frames_files(tmp_path)
+    with zipfile.ZipFile(path) as archive:
+        episode = json.loads(archive.read("episode.json"))
+        names = archive.namelist()
+    assert [("video" in turn) for turn in episode["turns"]] == [False, False]
+    assert not [name for name in names if name.endswith(".mp4")]
+    assert harness.faults == []
+
+
+def test_a_real_step_video_is_stored_byte_for_byte(monkeypatch, tmp_path):
+    # an H.264 MP4 as galaxea_dojo's CallVideo encodes it (a real call's, 38 KB, kept beside this test)
+    video = (pathlib.Path(__file__).parent / "data" / "galaxea_call_video.mp4").read_bytes()
+    tool = VideoTool(TWO_ARM, video=video)
+    harness = FramesHarness(monkeypatch, tmp_path, tool)
+
+    harness.run(env_args={"task": "Manipulate-v0", "reset_point": "pre_grasp", "seed": 3})
+
+    [path] = frames_files(tmp_path)
+    with zipfile.ZipFile(path) as archive:
+        assert archive.read("000_video.mp4") == video
+        assert archive.read("001_video.mp4") == video

@@ -619,7 +619,9 @@ class PearAgentLoop(ToolAgentLoop):
         self.episode.update(result)
         self.seen_state = result["state"]
         self.turns[-1].update(outcome=result["outcome"], executed=result["executed"], native_actions=result["actions"])
-        if "video" in result:  # a family whose steps record their control steps' frames (galaxea_dojo's)
+        # a family whose steps record their control steps' frames (galaxea_dojo's): None for a call without one (its
+        # first control step ended the episode, whose frame is the next scene's)
+        if "video" in result and result["video"] is not None:
             if not isinstance(result["video"], bytes) or not result["video"]:
                 raise TypeError(f"{env_class.__name__}'s step video is {type(result['video']).__name__}, not mp4 bytes")
             self.turn_videos[len(self.turns) - 1] = result["video"]
