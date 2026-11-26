@@ -155,7 +155,9 @@ def test_a_server_publishes_its_warm_caches_as_their_seed_and_the_next_server_co
     assert (seed / "warp" / "kernel.bin").read_text() == "kernel"
     assert (seed / GalaxeaDojoProcesses.RTX_SHADER_CACHE_DIR_NAME / "warm-up" / "pipelines.bin").exists()
     assert (seed / GalaxeaDojoProcesses.RTX_CACHE_DIR_NAME / "texture.png").exists()
-    assert (seed / GalaxeaDojoProcesses.SEED_COMPLETE).exists() and list(seed.parent.iterdir()) == [seed]
+    # published in place, its complete file last, by the server that took its lock
+    assert (seed / GalaxeaDojoProcesses.SEED_COMPLETE).exists()
+    assert sorted(seed.parent.iterdir()) == [seed, seed.with_name(f"{seed.name}.lock")]
 
     setup.warm_ups.clear()
     processes, _ = GalaxeaDojoFrankaEnv.setup_env(setup.context)  # the next server on the machine's GPU 1
@@ -164,6 +166,21 @@ def test_a_server_publishes_its_warm_caches_as_their_seed_and_the_next_server_co
     assert (Path(processes[0].variables["OVRTX_SHADER_CACHE_PATH"]) / "pipelines.bin").read_text() == "pipelines"
     assert (Path(processes[0].variables["DOJO_RTX_CACHE_DIR"]) / "texture.png").exists()
     assert any("seeded the caches" in line for line in setup.server_log)
+
+
+def test_a_server_that_finds_the_seed_s_lock_taken_leaves_the_seed_to_its_publisher_and_starts(setup, tmp_path, monkeypatch):
+    monkeypatch.setenv("GALAXEA_DOJO_CACHE_SEEDS", str(tmp_path / "seeds"))
+    git = ["git", "-C", str(setup.root), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "galaxea_dojo"], check=True)
+    commit = subprocess.run([*git, "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True).stdout.strip()
+    seed = tmp_path / "seeds" / f"rtx-NVIDIA_B20Z-580.159.04-{commit}"
+    seed.with_name(f"{seed.name}.lock").mkdir(parents=True)  # another server of the launch publishes it
+
+    processes, _ = GalaxeaDojoFrankaEnv.setup_env(setup.context)
+
+    assert len(setup.warm_ups) == len(GalaxeaDojoFrankaEnv.WARM_UP_EPISODES) and processes  # warmed up, started
+    assert not seed.exists()  # and wrote nothing of the seed
 
 
 def test_every_rtx_process_starts_from_its_own_copy_of_the_warm_up_s_shader_cache(setup, monkeypatch):

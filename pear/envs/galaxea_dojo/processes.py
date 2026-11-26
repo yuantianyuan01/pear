@@ -14,7 +14,6 @@ from pear.envs.galaxea_dojo.mps import MPSDaemon
 from pear.sim.env import StatefulEnv
 from pear.sim.process import SimulatorProcess
 from pear.sim.schemas import ServerContext
-from pear.utils.system_utils import host_pid
 
 
 class GalaxeaDojoProcesses:
@@ -52,8 +51,8 @@ class GalaxeaDojoProcesses:
     NVIDIA_VERSION_FILE = Path("/proc/driver/nvidia/version")  # the kernel driver's version
     # the warm caches' seeds on the shared disk (GALAXEA_DOJO_CACHE_SEEDS; unset: none), one by renderer, GPU model,
     # driver and galaxea_dojo commit: a server copies its seed into its caches instead of warming up (Warp's kernels,
-    # the rtx pipelines and derived assets: 8 minutes cold, seconds from a seed), and once warmed up it publishes its
-    # caches as the seed, complete or not at all (renamed into place)
+    # the rtx pipelines and derived assets: 8 minutes cold, seconds from a seed), and once warmed up one server publishes
+    # its caches as the seed (_publish_seed), whose complete file says it is whole
     CACHE_SEEDS_VARIABLE = "GALAXEA_DOJO_CACHE_SEEDS"
     SEED_COMPLETE = "complete"  # a seed's last file: its host and time
     OMP_THREAD_N = 1  # a process's OpenMP threads
@@ -151,17 +150,23 @@ class GalaxeaDojoProcesses:
         return Path(os.environ[self.CACHE_SEEDS_VARIABLE]) / f"{self.renderer}-{model}-{driver}-{commit}"
 
     def _publish_seed(self, seed: Path) -> None:
-        """Publishes the server's warm caches as ``seed``, unless another server did first."""
-        staging = seed.with_name(f".{seed.name}.{host_pid()}")
-        staging.mkdir(parents=True)
-        for name in self._seeded_caches():
-            if (self.local_dir / name).is_dir():
-                shutil.copytree(self.local_dir / name, staging / name)
-        (staging / self.SEED_COMPLETE).write_text(f"{self.host} {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        """Publishes the server's warm caches as ``seed``, unless another server publishes it: the one whose mkdir of
+        the seed's lock directory succeeds writes the seed in place, its complete file last (no rename: on RapidFS a
+        renamed directory's old name comes back, and a directory holding it cannot be removed). A server that dies
+        while publishing leaves the lock: nobody publishes that seed until the lock is removed, and servers warm up. A
+        failed publish costs the next start its seed, never this server its start."""
+        lock = seed.with_name(f"{seed.name}.lock")
         try:
-            staging.rename(seed)  # a directory there already: another server's
-        except OSError:
-            shutil.rmtree(staging)
+            lock.mkdir(parents=True)
+        except FileExistsError:  # another server publishes it, or did
+            return
+        try:
+            for name in self._seeded_caches():
+                if (self.local_dir / name).is_dir():
+                    shutil.copytree(self.local_dir / name, seed / name, dirs_exist_ok=True)
+            (seed / self.SEED_COMPLETE).write_text(f"{self.host} {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        except OSError as exc:
+            self.context.log(f"could not publish the caches as {seed}: {exc!r}")
             return
         self.context.log(f"published the caches as {seed}")
 
