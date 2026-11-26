@@ -40,6 +40,10 @@ class GalaxeaDojoProcesses:
     # visual mesh banks and normal overlays), the server's on the machine's own disk, filled by its warm-up (its
     # writes are atomic): galaxea_dojo puts it in the checkout's .tmp otherwise, one directory for every machine
     RTX_CACHE_DIR_NAME = "rtx_cache"
+    # the rtx processes' derived-data store (UJITSO_DATASTORE_CONFIG), one a GPU on the machine's own disk: ovrtx keeps
+    # it in the checkout's .runtime otherwise, one store for every machine's processes, which holds 256 of them at
+    # most ("Failed to acquire exclusive lock to data store (256>=256)": the others run without it)
+    RTX_DATASTORE_DIR_NAME = "rtx_datastore"
     # an rtx process opens its own GPU's device file alone: the NVIDIA driver's Vulkan otherwise opens every GPU of the
     # machine and keeps objects on each, and the driver serializes the calls of all of a machine's processes on one
     # lock (its RM API lock, the GPUs' firmware RPCs under it): 256 rtx processes of a machine opening 64 at once
@@ -111,9 +115,19 @@ class GalaxeaDojoProcesses:
         (self.local_dir / self.WARP_CACHE_DIR_NAME).mkdir(parents=True)
         if self.renderer == "rtx":
             (self.local_dir / self.RTX_SHADER_CACHE_DIR_NAME / "warm-up").mkdir(parents=True)
+            for gpu in self.context.gpu_ids:
+                (self.local_dir / self.RTX_DATASTORE_DIR_NAME / str(gpu)).mkdir(parents=True)
             subprocess.run(
-                ["gcc", "-shared", "-fPIC", "-O2", "-o", str(self.local_dir / "nvidia_one_gpu.so"),
-                 str(self.NVIDIA_ONE_GPU_SHIM), "-ldl"],
+                [
+                    "gcc",
+                    "-shared",
+                    "-fPIC",
+                    "-O2",
+                    "-o",
+                    str(self.local_dir / "nvidia_one_gpu.so"),
+                    str(self.NVIDIA_ONE_GPU_SHIM),
+                    "-ldl",
+                ],
                 check=True,
             )
         # where galaxea_dojo writes its run records: the checkout's outputs/, or the machine's directory it links to
@@ -199,6 +213,7 @@ class GalaxeaDojoProcesses:
         }
         if self.renderer == "rtx":
             variables["DOJO_RTX_CACHE_DIR"] = str(self.local_dir / self.RTX_CACHE_DIR_NAME)
+            variables["UJITSO_DATASTORE_CONFIG"] = f"local://{self.local_dir / self.RTX_DATASTORE_DIR_NAME / str(gpu)}"
             variables["LD_PRELOAD"] = str(self.local_dir / "nvidia_one_gpu.so")
             variables["GALAXEA_DOJO_NVIDIA_MINOR"] = self.gpu_minors[gpu]
         return variables
