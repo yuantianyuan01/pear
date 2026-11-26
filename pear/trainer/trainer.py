@@ -176,6 +176,9 @@ class PearTrainerMixin(SessionCapMixin):
                 f"repetition_penalty={repetition_penalty} requires algorithm.filter_groups.enable=true with "
                 "algorithm.filter_groups.metric=reward"
             )
+        # an episode ended at its first loop lacks all after it, of which only the repetition penalty trains nothing
+        if config.loop_stop and repetition_penalty == 0.0:
+            raise ValueError("loop_stop=true requires repetition_penalty > 0")
 
         super().__init__(config)
         # restored in-flight prompt groups the refill sends first, under the session cap

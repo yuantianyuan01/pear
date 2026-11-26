@@ -140,7 +140,12 @@ class CapHarness:
         self.loop.response_length = BUDGET
         self.loop.think_end_id = THINK_END_ID  # PearAgentLoop's constructor's
         self.loop.config = OmegaConf.create(
-            {"run_dir": "/nowhere", "trajectory_dump": {"group_fraction": 0.0}, "episode_frames": {"save": False}}
+            {
+                "run_dir": "/nowhere",
+                "trajectory_dump": {"group_fraction": 0.0},
+                "episode_frames": {"save": False},
+                "loop_stop": False,
+            }
         )
 
     def turn(self, used: int = 0) -> tuple[AgentState, AgentData]:
@@ -151,6 +156,7 @@ class CapHarness:
         self.loop.think_cap = tool.config.get("turn_think_cap")
         self.loop.answer_allowance = tool.config.get("turn_answer_allowance")
         self.loop.think_close_ids = None if self.loop.think_cap is None else tokens(THINK_CLOSE)
+        self.loop.loop_stop = False
         self.loop.episode, self.loop.end_reason, self.loop.seen_state = Episode({}), None, {}
         self.loop.turns, self.loop.turn_coords, self.loop.loop_spans = [], [], []
         agent_data = AgentData([{"role": "user", "content": "the frames"}], [], None, None, None, {}, "session", {})
@@ -330,7 +336,12 @@ class EpisodeHarness(CapHarness):
     def __init__(self, monkeypatch, run_dir, texts: list[str]) -> None:
         super().__init__(texts, ReachingTool())
         self.loop.config = OmegaConf.create(
-            {"run_dir": str(run_dir), "trajectory_dump": {"group_fraction": 1.0}, "episode_frames": {"save": False}}
+            {
+                "run_dir": str(run_dir),
+                "trajectory_dump": {"group_fraction": 1.0},
+                "episode_frames": {"save": False},
+                "loop_stop": False,
+            }
         )
         monkeypatch.delenv("PEAR_LOG_TURNS")
         monkeypatch.setenv("PEAR_LOG_DIR", str(run_dir))

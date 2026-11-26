@@ -36,6 +36,7 @@ def ended(
         "capped_turns": 0,
         "loop_turns": loops,
         "loop_tokens": 1000 * loops,
+        "top_word_densities": [],
     }
 
 
@@ -89,6 +90,9 @@ def test_a_window_counts_its_own_episodes_end_reasons_and_tasks():
 
     assert (first["finished"], first["success"]) == (4, 2)
     assert first["end_reason"] == {"env": 2, "parse": 1, "budget": 1}
+    # an episode its first loop ended (loop_stop)
+    looped = window_stats([ended("a", False, "loop", loops=1), ended("a", True)], 0, ROLLOUT_N, {}, ENV_CLASSES)
+    assert looped["end_reason"] == {"loop": 1, "env": 1}
     assert second["tasks"] == {"task_2": [1, 1], "task_1": [2, 0]}
     assert [window["task_loops"] for window in windows()] == [{}, {}, {}]
 

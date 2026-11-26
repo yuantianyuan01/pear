@@ -237,10 +237,10 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
     # a resumed launch: a group restored from the checkpoint had stored one successful session, and runs the other
     prior_outcomes = {"restored": [True]}
     # the episodes that end during each step, as the agent loops report them: in the first a group of mixed outcomes
-    # and the first of a group the second step completes, in the second the restored group's last, in the fourth a
-    # group won; none in the third and the fifth
+    # and the first of a group the second step completes, which its loop ended (loop_stop), in the second the restored
+    # group's last, in the fourth a group won; none in the third and the fifth
     episodes = {
-        1: [("mixed", True, "env"), ("mixed", False, "parse"), ("split", False, "budget")],
+        1: [("mixed", True, "env"), ("mixed", False, "parse"), ("split", False, "loop")],
         2: [("split", True, "env"), ("restored", True, "env")],
         4: [("won", True, "env"), ("won", True, "env")],
     }
@@ -265,6 +265,7 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
                 # the "split" group's failure loops in its second turn
                 "loop_turns": int(uid == "split" and not success),
                 "loop_tokens": 2000 * int(uid == "split" and not success),
+                "top_word_densities": [],
                 "env_class": "LiberoEnv",
                 "frames": "saved",
             }
@@ -328,6 +329,7 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
         "rollout/end_reason/env": 2,
         "rollout/end_reason/parse": 0,
         "rollout/end_reason/budget": 0,
+        "rollout/end_reason/loop": 0,
         "rollout/frames_write_failures": 0,  # every frames file written
         "rollout/invalid_starts": 0,  # every start played
         # both successes: no failure's keys
@@ -377,6 +379,13 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
         "rollout/repetition/by_env/LiberoEnv/loop_episodes": 0,
         "rollout/repetition/by_env/LiberoEnv/loop_turns": 0,
         "rollout/repetition/by_env/LiberoEnv/loop_tokens": 0,
+    }
+    # every end reason counted, the first loop's end among them
+    assert {key: value for key, value in logged[1].items() if key.startswith("rollout/end_reason/")} == {
+        "rollout/end_reason/env": 1,
+        "rollout/end_reason/parse": 1,
+        "rollout/end_reason/budget": 0,
+        "rollout/end_reason/loop": 1,
     }
     assert {key: value for key, value in logged[1].items() if key.startswith("rollout/repetition/")} == {
         "rollout/repetition/by_env/LiberoEnv/loop_episodes": 1,

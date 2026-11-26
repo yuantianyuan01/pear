@@ -44,6 +44,7 @@ class TurnHarness:
         self.loop = object.__new__(PearAgentLoop)
         self.loop.config = types.SimpleNamespace(run_dir=run_dir)
         self.loop.response_budget, self.loop.think_cap = RESPONSE_LENGTH, None  # no cap on a turn's thinking
+        self.loop.loop_stop = False
         self.agent_data = types.SimpleNamespace(messages=[], response_mask=[])
 
     def run(self) -> None:

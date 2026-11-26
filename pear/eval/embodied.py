@@ -300,6 +300,9 @@ class EmbodiedEvaluation:
         self.config = config
 
     def run(self) -> None:
+        # an evaluation's episodes run their loops out, as the policy would (pear/configs/base.yaml)
+        if self.config.loop_stop:
+            raise ValueError("loop_stop=true is a training's: an evaluation's episodes run their loops out")
         RunConfig(self.config).prepare()
 
         # without the two checks of a training (pear/trainer/main.py): validate_config checks the actor's batch sizes

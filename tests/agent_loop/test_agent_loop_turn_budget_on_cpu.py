@@ -37,6 +37,7 @@ class TurnHarness:
 
         self.loop = object.__new__(PearAgentLoop)
         self.loop.response_budget, self.loop.think_cap = RESPONSE_LENGTH, None  # no cap on a turn's thinking
+        self.loop.loop_stop = False
         self.loop.end_reason = None
         self.loop.episode, self.loop.seen_state, self.loop.turns, self.loop.turn_coords = Episode({}), None, [], []
         self.loop.loop_spans = []

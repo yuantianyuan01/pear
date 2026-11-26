@@ -47,7 +47,8 @@ length_bonus: 0.0
 # on its canonical reward (algorithm.filter_groups.enable=true, metric=reward). Counted per step: rollout/repetition/*
 # (the loops, on or off; on: the rows, their windows' tokens, window_tokens, and those cut after them, cut_tokens) and
 # training/repetition/* (on: the judged looping episodes, zeroed_episodes, and successes among them, zeroed_successes;
-# the loop-only rows dropped). 0: off
+# the loop-only rows dropped). With loop_stop (base.yaml) a training episode ends at its first loop: its generation
+# stops about where its training does. 0: off
 repetition_penalty: 0.0
 # task-adaptive sampling (pear.trainer.task_sampler.TaskSampler): the trainer draws the training rows itself, each
 # family (a row's env class) at its share of the rows, so the episode files' mix of the families stays. An env class of

@@ -32,6 +32,15 @@ trajectory_dump:
 # compress)
 episode_frames:
   save: false
+# A training episode ends at its first loop (pear.agent_loop.repetition): a turn generates in calls of
+# PearAgentLoop.LOOP_CHECK_TOKENS tokens at most, each that ends at that cap followed by a check of the turn's generated
+# tokens so far, and the turn in which a loop is found (during its generation or at its end) is the episode's last: the
+# episode ends there as a failure (end_reason loop, rollout/end_reason/loop), no action of the turn executed, its loop
+# spans kept. The repetition penalty, which it requires (repetition_penalty > 0: training.yaml), trains nothing of a
+# looping trajectory after its first loop's onset window, so only generation the training never takes is cut. A turn
+# of fewer tokens than LOOP_CHECK_TOKENS is one call as without. A validation's episodes and an evaluation's run their
+# loops out (an evaluation refuses it). false: off, every turn one call
+loop_stop: false
 
 algorithm:
   adv_estimator: grpo  # a sample's advantage within its group: no critic

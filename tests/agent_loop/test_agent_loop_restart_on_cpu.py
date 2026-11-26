@@ -20,7 +20,12 @@ RESPONSE_LENGTH = 256_000  # the run's response tokens, the trajectory's budget 
 ROW = {"uid": "the row's prompt group", "global_steps": 3, "session_id": 0, "validation": False}
 # the run's config as the loop reads it: no trajectory dump
 CONFIG = OmegaConf.create(
-    {"run_dir": "/nowhere", "trajectory_dump": {"group_fraction": 0.0}, "episode_frames": {"save": False}}
+    {
+        "run_dir": "/nowhere",
+        "trajectory_dump": {"group_fraction": 0.0},
+        "episode_frames": {"save": False},
+        "loop_stop": False,
+    }
 )
 
 

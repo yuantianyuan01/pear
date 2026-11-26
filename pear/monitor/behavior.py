@@ -14,13 +14,15 @@ import numpy as np
 # and their sums over a window of episodes (BehaviorWindow, which RolloutWindows keeps). The agent loop records an
 # episode's as it ends (PearAgentLoop.run): its env class's name (env_class), the pixel coordinates in each assistant
 # turn's thinking (turn_coords), each action the environment carried out, in a family of one arm (move), its turns whose
-# thinking reached its tool's cap and was closed for it (capped_turns: PearAgentLoop.THINK_CLOSE), and its turns that
+# thinking reached its tool's cap and was closed for it (capped_turns: PearAgentLoop.THINK_CLOSE), its turns that
 # loop with the generated tokens of their loops, each from its onset to its end (loop_turns, loop_tokens:
-# pear.agent_loop.repetition). A backfill from a run's sim logs builds the same: turn_coords(line["text"], "</think>")
-# of each turns_*.jsonl line of the episode in turn order, move(line["action"], line["executed"], line["outcome"]) of
-# each actions_*.jsonl line of it with an action (the opening call has none), the sums of the episode's turns_*.jsonl
-# lines' think_capped and loop (its loop_tokens from loop_spans of a line's text re-encoded), and the EnvClassSpec of
-# each env class of the run's tool config.
+# pear.agent_loop.repetition), and the top-word density of each turn with a word of thinking (top_word_densities:
+# top_word_density, the lexical drift that comes before a loop). A backfill from a run's sim logs builds the same:
+# turn_coords(line["text"], "</think>") and top_word_density(line["text"], "</think>") of each turns_*.jsonl line of
+# the episode in turn order, move(line["action"], line["executed"], line["outcome"]) of each actions_*.jsonl line of it
+# with an action (the opening call has none), the sums of the episode's turns_*.jsonl lines' think_capped and loop (its
+# loop_tokens from loop_spans of a line's text re-encoded), and the EnvClassSpec of each env class of the run's tool
+# config.
 #
 # The keys, over a window's episodes (BehaviorWindow.metrics):
 #   rollout/grounding/*                every env class's turns: coord_turn_frac (the share of the turns with a pixel
@@ -42,7 +44,9 @@ import numpy as np
 #                                      with one such turn or more), both at 0 for an env class whose tool has no cap
 #   rollout/repetition/by_env/<class>/ each env class of the run's tool config: loop_episodes (its episodes with a
 #                                      looping turn or more), loop_turns and loop_tokens (the generated tokens of the
-#                                      loops, each from its onset to its end: pear.agent_loop.repetition)
+#                                      loops, each from its onset to its end: pear.agent_loop.repetition; under
+#                                      loop_stop an episode's loop is its last turn's, cut 64 to ~1100 tokens after its
+#                                      onset), top_word_density/{mean,p90} (over its turns with a word of thinking)
 # The env classes come from the run's tool config, whatever ended in the window: a class's counts (turns, actions,
 # capped_episodes, loop_*) are always there, at 0 when none of its turns or actions are in the window, and a ratio is
 # left out without its turns or actions (the first or the later turns, the successes' or the failures'), never at a
@@ -63,6 +67,7 @@ import numpy as np
 
 # a pixel coordinate as the model writes one in its thinking, "(123, 45)": two or three digits each
 PIXEL_COORDS = re.compile(r"\(\s*\d{2,3}\s*,\s*\d{2,3}\s*\)")
+WORD = re.compile(r"\w+")  # a word of a turn's thinking, for its top-word density
 TWO_ARM_PARTS = ("left_arm", "right_arm")  # the arms of a two-arm family's action, whose actions have no move metrics
 # the parts of a one-arm family's action that move reads, and their quantities: those of its arm and its gripper
 ONE_ARM_PARTS = {"arm": ("x", "y", "z", "roll", "pitch", "yaw"), "gripper": ("width",)}
@@ -84,6 +89,20 @@ def turn_coords(text: str, think_end: str | None) -> int:
     thinking, closed, _ = text.rpartition(think_end)
 
     return len(PIXEL_COORDS.findall(thinking if closed else text))
+
+
+def top_word_density(text: str, think_end: str | None) -> float | None:
+    """The count of the most frequent word (WORD, lowercase) per 1000 words of the thinking of a turn's ``text`` (as
+    turn_coords reads it); None for a turn without a word of thinking, as in a family that does not think."""
+    if think_end is None:
+        return None
+
+    thinking, closed, _ = text.rpartition(think_end)
+    words = collections.Counter(WORD.findall((thinking if closed else text).lower()))
+    if not words:
+        return None
+
+    return 1000 * max(words.values()) / words.total()
 
 
 def move(action: dict[str, dict[str, float]], executed: int, outcome: str | None) -> dict[str, Any]:
@@ -137,8 +156,9 @@ class EnvClassSpec:
 class BehaviorWindow:
     """The grounding, the movement, the capped thinking and the loops of a window's episodes of a run's
     ``env_classes``, summed per env class as each ends from its record's ``env_class``, ``success``, ``turn_coords``,
-    ``moves``, ``capped_turns``, ``loop_turns`` and ``loop_tokens``: counts, and the translations of the actions (for
-    their median and p90), whatever the episodes' length; an episode's class is "success" (the environment's) or
+    ``moves``, ``capped_turns``, ``loop_turns``, ``loop_tokens`` and ``top_word_densities``: counts, and the
+    translations of the actions (for their median and p90) and the turns' top-word densities, whatever the episodes'
+    length; an episode's class is "success" (the environment's) or
     "failure" (every other end). An episode of no env class of the run, actions of a two-arm one, an outcome its env
     class does not name, or more capped or looping turns than turns raise, the window as it was."""
 
@@ -176,10 +196,12 @@ class BehaviorWindow:
         # by env class: the turns whose thinking was closed at the cap, and the episodes with one such turn or more
         self.capped_turn_n: collections.Counter[str] = collections.Counter()
         self.capped_episode_n: collections.Counter[str] = collections.Counter()
-        # by env class: the looping turns, the episodes with one or more, and the tokens of their loops
+        # by env class: the looping turns, the episodes with one or more, the tokens of their loops and the turns'
+        # top-word densities
         self.loop_turn_n: collections.Counter[str] = collections.Counter()
         self.loop_episode_n: collections.Counter[str] = collections.Counter()
         self.loop_token_n: collections.Counter[str] = collections.Counter()
+        self.top_word_densities = {name: array.array("d") for name in self.env_classes}
 
     def add(self, record: dict[str, Any]) -> None:
         """An episode that ended in the window."""
@@ -216,6 +238,7 @@ class BehaviorWindow:
         self.loop_turn_n[name] += loop_turns
         self.loop_episode_n[name] += loop_turns > 0
         self.loop_token_n[name] += record["loop_tokens"]
+        self.top_word_densities[name].extend(record["top_word_densities"])
 
     def metrics(self) -> dict[str, float]:
         """The window's rollout/grounding/*, rollout/move/*, rollout/think_cap/* and rollout/repetition/* metrics under
@@ -242,6 +265,9 @@ class BehaviorWindow:
             metrics[f"{prefix}loop_episodes"] = self.loop_episode_n[name]
             metrics[f"{prefix}loop_turns"] = self.loop_turn_n[name]
             metrics[f"{prefix}loop_tokens"] = self.loop_token_n[name]
+            if self.top_word_densities[name]:
+                metrics[f"{prefix}top_word_density/mean"] = float(np.mean(self.top_word_densities[name]))
+                metrics[f"{prefix}top_word_density/p90"] = float(np.percentile(self.top_word_densities[name], 90))
         for name in one_arm_names:
             prefix = f"rollout/move/by_env/{name}/"
             metrics[f"{prefix}actions"] = sum(len(self.translations[name, cls]) for cls in self.CLASSES)

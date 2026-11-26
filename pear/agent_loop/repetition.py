@@ -7,13 +7,20 @@ import numpy as np
 # A turn loops where a span of LOOP_WINDOW of its generated tokens repeats itself at one period p of at most
 # LOOP_MAX_PERIOD tokens: LOOP_COVERAGE of the span's tokens or more each equal the token p before it. A word repeated
 # is a period of its tokens (" pinch pinch ..." one, " pinch closed pinch closed ..." two); any span counts, so a loop
-# the turn left to go on to an action is one; a turn shorter than the window has none. Calibrated on two runs' training
-# turns (2M, re-encoded with the model's tokenizer): every turn it flags is a loop, and a loop it misses repeats over
-# fewer tokens than the window. A span of 512 tokens takes lists of positions written step by step for loops; one of
-# 2048 tokens misses more of the shorter loops
+# the turn left to go on to an action is one; a turn shorter than the window has no such span. Calibrated on two runs'
+# training turns (2M, re-encoded with the model's tokenizer): every turn it flags is a loop, and a loop it misses
+# repeats over fewer tokens than the window. A span of 512 tokens takes lists of positions written step by step for
+# loops; one of 2048 tokens misses more of the shorter loops
 LOOP_WINDOW = 1024
 LOOP_MAX_PERIOD = 32
 LOOP_COVERAGE = 0.9
+# A turn loops too where LOOP_RUN_TOKENS of its generated tokens or more in a row each equal the token p before them,
+# for one period p of at most LOOP_RUN_MAX_PERIOD (a run: 64 such tokens are 65 " pinch" in a row), which a loop shows
+# right after its onset where the window needs about LOOP_WINDOW tokens of it. Of 311 looping LIBERO-Long episodes,
+# 96% of the first loops have period 1 (" pinch"), the rest 2 to 8, all in the thinking; in 34,814 turns without a loop
+# a run of 32 identical tokens or more came 29 times, each itself a short loop the window misses
+LOOP_RUN_TOKENS = 64
+LOOP_RUN_MAX_PERIOD = 8
 # a loop's ends: its first and its last LOOP_ONSET_RUN tokens in a row that each repeat the token a period before (a
 # span at LOOP_COVERAGE has such a run: one without it would repeat at most 3 tokens of every 4)
 LOOP_ONSET_RUN = 4
@@ -26,24 +33,35 @@ LOOP_ONSET_WINDOW = 64
 
 def loop_spans(token_ids: Sequence[int]) -> list[tuple[int, int]]:
     """The loops of a turn's generated ``token_ids``, as [start, end) positions in them, in order; none for a turn
-    without one. A loop is a stretch of overlapping spans of LOOP_WINDOW tokens that each repeat themselves at one
-    period (LOOP_COVERAGE of their tokens), the shortest such period of 1 to LOOP_MAX_PERIOD: a loop of period p repeats
-    at every multiple of p too, and a stretch's longer periods would reach past it into the action, whose json repeats
-    its keys' syntax at their period. A loop starts at its stretch's first run of LOOP_ONSET_RUN tokens that each equal
-    the token a period before, the first token that repeats its unit (a stretch may begin and end with some tokens
-    around the loop), and ends after its last such run, its last token that still repeats: what the turn goes on to
-    after it, a recovery and an action, is none of it. Its tokens are a longer period's no more; loops less than about
-    twice (1 - LOOP_COVERAGE) x LOOP_WINDOW tokens apart are one."""
+    without one. A loop is a run or a stretch, those that overlap one loop from the first's start to the last's end. A
+    run is LOOP_RUN_TOKENS tokens or more in a row that each equal the token a period of 1 to LOOP_RUN_MAX_PERIOD
+    before them, from its first such token (the first that repeats its unit) to its last. A stretch is made of
+    overlapping spans of LOOP_WINDOW tokens that each repeat themselves at one period (LOOP_COVERAGE of their tokens),
+    the shortest such period of 1 to LOOP_MAX_PERIOD: a loop of period p repeats at every multiple of p too, and a
+    stretch's longer periods would reach past it into the action, whose json repeats its keys' syntax at their period.
+    A stretch's loop starts at its first run of LOOP_ONSET_RUN tokens that each equal the token a period before, the
+    first token that repeats its unit (a stretch may begin and end with some tokens around the loop), and ends after
+    its last such run, its last token that still repeats: what the turn goes on to after it, a recovery and an action,
+    is none of it. Its tokens are a longer period's no more; loops less than about twice (1 - LOOP_COVERAGE) x
+    LOOP_WINDOW tokens apart are one."""
     ids = np.asarray(token_ids)
     n = len(ids)
-    if n < LOOP_WINDOW:
-        return []
+    spans = []
 
+    # the runs: each between a rise and a fall of the repeats, padded with a token that repeats none at each end
+    for period in range(1, LOOP_RUN_MAX_PERIOD + 1):
+        repeating = np.zeros(n + 2, dtype=np.int8)
+        repeating[period + 1 : n + 1] = ids[period:] == ids[:-period]
+        edges = np.flatnonzero(np.diff(repeating))
+        starts, ends = edges[::2], edges[1::2]
+        long = ends - starts >= LOOP_RUN_TOKENS
+        spans += [(int(start), int(end)) for start, end in zip(starts[long], ends[long], strict=True)]
+
+    # the stretches, of a turn of LOOP_WINDOW tokens or more
     needed = int(np.ceil(LOOP_COVERAGE * LOOP_WINDOW))  # a span's repeats
     taken = np.zeros(n, dtype=bool)  # of a loop of a shorter period
     counts = np.zeros(n + 1, dtype=np.int64)  # by position: the repeats before it
-    spans = []
-    for period in range(1, LOOP_MAX_PERIOD + 1):
+    for period in range(1, LOOP_MAX_PERIOD + 1) if n >= LOOP_WINDOW else ():
         repeating = np.zeros(n, dtype=bool)  # equal to the token a period before, of no loop yet
         repeating[period:] = ids[period:] == ids[:-period]
         repeating &= ~taken
@@ -64,7 +82,7 @@ def loop_spans(token_ids: Sequence[int]) -> list[tuple[int, int]]:
             spans.append(span)
             taken[span[0] : span[1]] = True
 
-    # in order, a loop of a longer period around a shorter one's merged with it
+    # in order, a loop of a longer period around a shorter one's, and a run and a stretch of one loop, merged
     merged = []
     for start, end in sorted(spans):
         if merged and start <= merged[-1][1]:

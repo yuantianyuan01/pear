@@ -142,7 +142,12 @@ class FramesHarness:
 
         self.loop = object.__new__(PearAgentLoop)
         self.loop.config = OmegaConf.create(
-            {"run_dir": str(run_dir), "trajectory_dump": {"group_fraction": 0.0}, "episode_frames": {"save": save}}
+            {
+                "run_dir": str(run_dir),
+                "trajectory_dump": {"group_fraction": 0.0},
+                "episode_frames": {"save": save},
+                "loop_stop": False,
+            }
         )
         self.loop.tools = {ENV_CLASS: tool}
         self.loop.response_length = 100_000

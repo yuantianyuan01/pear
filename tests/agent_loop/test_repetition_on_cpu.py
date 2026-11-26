@@ -3,7 +3,15 @@
 import numpy as np
 import pytest
 
-from pear.agent_loop.repetition import LOOP_COVERAGE, LOOP_MAX_PERIOD, LOOP_ONSET_RUN, LOOP_WINDOW, loop_spans
+from pear.agent_loop.repetition import (
+    LOOP_COVERAGE,
+    LOOP_MAX_PERIOD,
+    LOOP_ONSET_RUN,
+    LOOP_RUN_MAX_PERIOD,
+    LOOP_RUN_TOKENS,
+    LOOP_WINDOW,
+    loop_spans,
+)
 
 PINCH, CLOSED = 7, 8  # the ids of " pinch" and " closed"
 
@@ -52,17 +60,63 @@ def test_separate_loops_of_a_turn_are_each_a_span():
     assert loop_spans(turn) == [(301, 1500), (2301, 3800)]
 
 
-def test_a_loop_shorter_than_the_window_is_none():
-    # the window's repeats fall short of LOOP_COVERAGE
+def varied(n: int) -> list[int]:
+    """n tokens of " pinch" with a " closed" every 25th: no run of LOOP_RUN_TOKENS, 23 of every 25 tokens repeat."""
+    return [CLOSED if index % 25 == 24 else PINCH for index in range(n)]
+
+
+def test_a_varied_loop_shorter_than_the_window_is_none():
+    # no run, and the window's repeats fall short of LOOP_COVERAGE
     loop_n = int(LOOP_COVERAGE * LOOP_WINDOW) - 10
-    turn = text(1000) + repeated([PINCH], loop_n) + text(1000, first=3000)
+    turn = text(1000) + varied(loop_n) + text(1000, first=3000)
 
     assert loop_spans(turn) == []
 
 
-def test_a_turn_shorter_than_the_window_has_none_however_it_repeats():
-    assert loop_spans(repeated([PINCH], LOOP_WINDOW - 1)) == []
-    assert loop_spans(repeated([PINCH], LOOP_WINDOW)) == [(1, LOOP_WINDOW)]
+def test_a_turn_shorter_than_the_window_has_a_run_s_loop_alone():
+    assert loop_spans(text(300) + varied(LOOP_WINDOW - 400)) == []
+    assert loop_spans(text(300) + repeated([PINCH], LOOP_WINDOW - 400)) == [(301, LOOP_WINDOW - 100)]
+
+
+@pytest.mark.parametrize(("repeats", "loops"), [(LOOP_RUN_TOKENS, True), (LOOP_RUN_TOKENS - 1, False)])
+def test_a_word_repeated_is_a_loop_from_loop_run_tokens_repeats_on(repeats, loops):
+    # " pinch" once, then ``repeats`` times more, each the token before it, then thinking that goes on
+    turn = text(300) + [PINCH] * (repeats + 1) + text(300, first=5000)
+
+    assert loop_spans(turn) == ([(301, 301 + repeats)] if loops else [])
+
+
+@pytest.mark.parametrize("period", range(2, LOOP_RUN_MAX_PERIOD + 1))
+def test_a_unit_of_up_to_loop_run_max_period_tokens_repeated_over_a_run_is_a_loop_from_its_first_repeat(period):
+    unit = text(period, first=5000)
+    turn = text(300) + repeated(unit, period + LOOP_RUN_TOKENS) + text(300, first=8000)
+
+    assert loop_spans(turn) == [(300 + period, 300 + period + LOOP_RUN_TOKENS)]
+
+
+def test_a_unit_longer_than_loop_run_max_period_repeated_short_of_the_window_is_none():
+    unit = text(LOOP_RUN_MAX_PERIOD + 1, first=5000)
+
+    assert loop_spans(text(300) + repeated(unit, 500) + text(300, first=8000)) == []
+
+
+def test_short_natural_repetitions_are_none():
+    # " 0, 0, 0" in coordinates and a list of positions, a word said twice, a json action, a separator line: as the
+    # model's tokenizer has them (" 0" ","; one token per json key and syntax mark)
+    zeros = [15, 11, 220] * 12  # "0, 0, 0, ..." of 12 numbers: 33 tokens each the one 3 before
+    action = []
+    for key in range(6):
+        action += [9000 + key, 61, 62, 63, 64, 65, 66, 67]  # "x": 0.0, "y": 0.0, ...
+    turn = text(200) + zeros + text(50, first=3000) + [PINCH, PINCH] + text(50, first=4000) + action + [70] * 20
+
+    assert loop_spans(turn) == []
+
+
+def test_a_run_and_a_stretch_of_one_loop_are_one_span_from_the_earlier_start():
+    # two runs of " pinch" a stray " closed" splits, one stretch of the window over both: one loop
+    turn = text(300) + repeated([PINCH], 100) + [CLOSED] + repeated([PINCH], 1500) + text(100, first=5000)
+
+    assert loop_spans(turn) == [(301, 1901)]
 
 
 def test_a_loop_whose_word_varies_regularly_is_one_at_the_word_s_period():

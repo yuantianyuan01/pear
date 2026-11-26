@@ -12,7 +12,7 @@ import pytest
 
 from pear.envs.libero.env import LiberoEnv
 from pear.envs.robodojo.env import RoboDojoEnv
-from pear.monitor.behavior import BehaviorWindow, EnvClassSpec, is_one_arm, move, turn_coords
+from pear.monitor.behavior import BehaviorWindow, EnvClassSpec, is_one_arm, move, top_word_density, turn_coords
 from pear.monitor.rollout_window import RolloutWindows, window_stats
 
 ROLLOUT_N = 2  # the episodes of a prompt group
@@ -105,6 +105,9 @@ def ended(
         "capped_turns": capped_turns,
         "loop_turns": loop_turns,
         "loop_tokens": loop_tokens,
+        "top_word_densities": [
+            density for density in (top_word_density(text, "</think>") for text in texts) if density is not None
+        ],
     }
 
 
@@ -117,6 +120,18 @@ def test_a_turn_s_pixel_coordinates_are_those_of_its_thinking():
     assert turn_coords("Still looking: (10, 10) then (200, 300)", "</think>") == 2
     # a family that does not think has no thinking to count in
     assert turn_coords("(10, 10)", None) == 0
+
+
+def test_a_turn_s_top_word_density_is_its_thinking_s_most_frequent_word_per_1000_words():
+    # " pinch" 3 of the thinking's 8 words, its case aside; the answer's words count for nothing
+    text = "Pinch the bowl, pinch it: pinch closed now</think>pinch pinch pinch"
+    assert top_word_density(text, "</think>") == 1000 * 3 / 8
+    assert top_word_density("a b a a</think>b b b", "</think>") == 750.0
+    # a turn that never closed its thinking is all thinking
+    assert top_word_density("the bowl the plate", "</think>") == 500.0
+    # no word of thinking, or a family that does not think: none
+    assert top_word_density("</think>the answer", "</think>") is None
+    assert top_word_density("the bowl", None) is None
 
 
 def test_a_move_reads_the_arm_s_translation_turn_and_gripper():
@@ -207,6 +222,9 @@ def test_a_window_s_grounding_and_movement_split_by_success():
         "rollout/think_cap/capped_episodes": 0,
         "rollout/think_cap/capped_turn_frac": 0.0,
         **NO_LOOPS,
+        # the two turns with a word of thinking: 4 words of 1 each (250 per 1000), 2 of 1 each (500)
+        "rollout/repetition/top_word_density/mean": 375.0,
+        "rollout/repetition/top_word_density/p90": pytest.approx(250.0 + 0.9 * 250.0),
     }
 
 
@@ -402,6 +420,13 @@ def test_a_mixed_run_s_window_has_each_family_s_metrics_and_those_of_its_one_arm
         "rollout/repetition/by_env/ArxEnv/loop_episodes": 0,
         "rollout/repetition/by_env/ArxEnv/loop_turns": 0,
         "rollout/repetition/by_env/ArxEnv/loop_tokens": 0,
+        # each family's top-word densities, of its turns with a word of thinking: "10 20 30 40", "10 10", "55 66"
+        "rollout/repetition/by_env/LiberoEnv/top_word_density/mean": 250.0,
+        "rollout/repetition/by_env/LiberoEnv/top_word_density/p90": 250.0,
+        "rollout/repetition/by_env/FrankaEnv/top_word_density/mean": 1000.0,
+        "rollout/repetition/by_env/FrankaEnv/top_word_density/p90": 1000.0,
+        "rollout/repetition/by_env/ArxEnv/top_word_density/mean": 500.0,
+        "rollout/repetition/by_env/ArxEnv/top_word_density/p90": 500.0,
     }
     assert behavior == pytest.approx(expected)
     assert set(behavior) == set(expected)

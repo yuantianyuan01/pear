@@ -194,7 +194,7 @@ def test_the_rows_of_a_run_with_finished_episodes(sampled_replica):
         "accept_groups": 1,
         "zero": 1,
         "one": 0,
-        "end_reason": {"env": 3, "budget": 1},
+        "end_reason": {"env": 2, "loop": 1, "budget": 1},
         "tasks": {"task_10": [1, 0], "task_2": [3, 1]},
         "task_loops": {},
     }
@@ -205,14 +205,15 @@ def test_the_rows_of_a_run_with_finished_episodes(sampled_replica):
     assert ["".join(text for text, _ in row) for row in rows][2:] == [
         "episodes  4 done · 1 success (25.0%) · avg@n 0.250 · 4.0 turns/s",
         "groups    2 judged · 1 kept · 1 all-fail · 0 all-pass",
-        "ended by  env 3 · budget 1",
+        "ended by  env 2 · loop 1 · budget 1",
         # in natural order: task_2 before task_10
         "tasks     task_2 1/3  task_10 0/1",
         "loops     none",
         "engines   1/1 up · gen 0.5k tok/s · prompt 2k tok/s · 3 running · 1 waiting · 6 preempt/min",
         "cache hit 80.0%",
     ]
-    assert "loops" not in view._line(stats, RUNNING, DriverLog(), sampled_replica(), now=10.0)
+    line = view._line(stats, RUNNING, DriverLog(), sampled_replica(), now=10.0)
+    assert " | budget=1 env=2 loop=1 | " in line and "loops" not in line
 
     # the tasks of the most looping episodes, the most first, TOP_LOOP_TASKS of them
     stats["task_loops"] = {f"task_{index}": index for index in range(1, PanelView.TOP_LOOP_TASKS + 2)}
@@ -249,6 +250,7 @@ def ended(uid: str, success: bool, task: str) -> dict:
         "capped_turns": 0,
         "loop_turns": 0,
         "loop_tokens": 0,
+        "top_word_densities": [],
         "env_class": "LiberoEnv",
         "frames": "saved",
     }

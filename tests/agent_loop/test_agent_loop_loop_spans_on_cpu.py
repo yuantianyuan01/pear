@@ -37,7 +37,7 @@ def turn(monkeypatch, token_ids: list[int], mask: list[int] | None = None) -> Pe
         ToolAgentLoop, "_handle_generating_state", FakeGeneration(token_ids, mask or [1] * len(token_ids))
     )
     loop = object.__new__(PearAgentLoop)
-    loop.response_budget, loop.think_cap = 100_000, None
+    loop.response_budget, loop.think_cap, loop.loop_stop = 100_000, None, False
     loop.end_reason, loop.episode, loop.seen_state = None, Episode({}), None
     loop.turns, loop.turn_coords, loop.loop_spans = [], [], []
     loop.think_end_id = None

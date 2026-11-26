@@ -18,7 +18,7 @@ from pear.agent_loop.episode import EndReason, Episode
 from pear.agent_loop.protocol import InvalidAction
 from pear.agent_loop.repetition import loop_spans
 from pear.agent_loop.tool_parser import NoToolCall
-from pear.monitor.behavior import is_one_arm, move, turn_coords
+from pear.monitor.behavior import is_one_arm, move, top_word_density, turn_coords
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.sim.env import EpisodeLost, InvalidStart
 from pear.utils.file_utils import append_line
@@ -61,6 +61,13 @@ class PearAgentLoop(ToolAgentLoop):
         "\n\nConsidering the limited time, I have to give the action based on the thinking so far now.\n{think_end}\n\n"
         "```json\n"
     )
+    # under loop_stop (pear/configs/base.yaml), the generated tokens of a turn's call at most, after each of which that
+    # reached it the turn's tokens so far are checked for a loop. A continuation's prompt is the last one's with its
+    # tokens: its prefix cache hits up to its last full block (784 tokens of the Qwen3.8 replicas, the Gated DeltaNet's
+    # state kept at the block boundaries), so each costs a prefill of up to a block. A run (LOOP_RUN_TOKENS) is found at
+    # the first check 64 tokens after its onset; at 1024 an episode ends 64 to 1088 tokens after its loop's onset, which
+    # without the stop ran a median 78.7k tokens, and a turn under 1024 tokens (the median libero_10 one) is one call
+    LOOP_CHECK_TOKENS = 1024
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -73,6 +80,8 @@ class PearAgentLoop(ToolAgentLoop):
         self.think_cap: int | None = None
         self.answer_allowance: int | None = None
         self.think_close_ids: list[int] | None = None
+        # whether the episode ends at its first loop (run): loop_stop, a training trajectory's alone
+        self.loop_stop: bool | None = None
         self.episode: Episode | None = None  # created when a run of the trajectory starts (run)
         self.end_reason: EndReason | None = None  # how the episode ended, once it has
         self.seen_state: dict[str, dict[str, float]] | None = None  # the robot's state the model's next turn reads
@@ -118,6 +127,8 @@ class PearAgentLoop(ToolAgentLoop):
         # a trajectory of verl's validation (PearAgentLoopManager marks every dispatch): no part of the training's
         # progress
         validation = bool(kwargs["validation"])
+        # a training episode ends at its first loop under loop_stop; a validation's runs its loops out
+        self.loop_stop = bool(self.config.loop_stop) and not validation
 
         # each run of the trajectory is an episode of its own, from the row's env args (EpisodeDataset), which the
         # tool closes however the run ends; a run whose episode was lost (a stateful one) cannot go on: the
@@ -231,7 +242,7 @@ class PearAgentLoop(ToolAgentLoop):
             # (pear.monitor.behavior), which the log line leaves out: the actions the environment carried out are the
             # turns' with an action and no parse failure (an action that is none of the schema's has one), a family of
             # one arm's alone; the capped turns those whose thinking THINK_CLOSE closed; the looping turns and the
-            # generated tokens of their loops
+            # generated tokens of their loops; the top-word densities of the turns with a word of thinking
             moves = []
             if is_one_arm(self.tool.env_class.SCHEMA):
                 moves = [
@@ -241,6 +252,7 @@ class PearAgentLoop(ToolAgentLoop):
                 ]
             capped_turns = sum(turn["think_capped"] for turn in self.turns)
             loop_turns = sum(turn["loop_tokens"] > 0 for turn in self.turns)
+            densities = [turn["top_word_density"] for turn in self.turns if turn["top_word_density"] is not None]
             ProgressTracker.report_trajectory(
                 self.config.run_dir,
                 {
@@ -250,6 +262,7 @@ class PearAgentLoop(ToolAgentLoop):
                     "capped_turns": capped_turns,
                     "loop_turns": loop_turns,
                     "loop_tokens": sum(turn["loop_tokens"] for turn in self.turns),
+                    "top_word_densities": densities,
                 },
             )
 
@@ -392,14 +405,14 @@ class PearAgentLoop(ToolAgentLoop):
         think_capped = False  # THINK_CLOSE closed the turn's thinking
         budget_spent = False  # the cap cut the turn with no room left for THINK_CLOSE and a token of answer
         messages_n = len(agent_data.messages)  # the conversation's before the turn's
+        turn_start = len(agent_data.response_mask)  # the turn's first position in the response
         try:
-            await super()._handle_generating_state(
-                agent_data, {**sampling_params, "max_tokens": max_tokens}, ignore_termination
-            )
-            # the cap cut the turn, not the episode's budget (whose end comes below): a turn cut in its thinking gets
-            # THINK_CLOSE, one cut in its answer nothing, and its answer goes on in answer_allowance tokens of the
-            # remaining budget. Without room for THINK_CLOSE and a token of answer, the episode ends by its budget,
-            # keeping nothing of THINK_CLOSE (as _resume_generating a message that does not fit)
+            await self._generate(agent_data, sampling_params, max_tokens, ignore_termination, turn_start)
+            # the cap cut the turn, not the episode's budget (whose end comes below) nor a loop (which stops a turn
+            # short of its max_tokens): a turn cut in its thinking gets THINK_CLOSE, one cut in its answer nothing, and
+            # its answer goes on in answer_allowance tokens of the remaining budget. Without room for THINK_CLOSE and a
+            # token of answer, the episode ends by its budget, keeping nothing of THINK_CLOSE (as _resume_generating a
+            # message that does not fit)
             close_ids = None  # what goes between the cut generation and its answer's
             if (
                 self.think_cap is not None
@@ -427,9 +440,7 @@ class PearAgentLoop(ToolAgentLoop):
                         )
                     )
                 answer_tokens = min(self.response_budget - len(agent_data.response_mask), self.answer_allowance)
-                await super()._handle_generating_state(
-                    agent_data, {**sampling_params, "max_tokens": answer_tokens}, ignore_termination
-                )
+                await self._generate(agent_data, sampling_params, answer_tokens, ignore_termination, turn_start)
                 agent_data.assistant_turns -= 1  # the base class counted each generation: they are one turn
                 # the whole turn, which the turn log, the trajectory dump and the parser read: the base class parsed
                 # each generation alone, with a message of each, which the turn's parse and message replace (the answer
@@ -457,8 +468,8 @@ class PearAgentLoop(ToolAgentLoop):
         text = await self.loop.run_in_executor(None, self.tokenizer.decode, agent_data.response_ids)
         self.turn_coords.append(turn_coords(text, self.tool_parser.THINK_END))
         token_ids = np.asarray(agent_data.response_ids, dtype=np.int32)
-        # the turn's tokens the model generated, by the mask of the response's last ones: THINK_CLOSE is none of them
-        turn_start = len(agent_data.response_mask) - len(token_ids)  # the turn's first position in the response
+        # the turn's tokens the model generated, by the mask of its positions: THINK_CLOSE is none of them
+        assert len(agent_data.response_mask) - turn_start == len(token_ids), "the turn's tokens are not its positions'"
         generated = np.asarray(agent_data.response_mask[turn_start:]) == 1
         # the loops in them (thinking and answer): each from the first token of its repeats to its last, in the
         # response's positions, none of the turn's recovery and action after them
@@ -486,6 +497,8 @@ class PearAgentLoop(ToolAgentLoop):
                 "think_tokens": think_tokens,
                 "think_capped": think_capped,
                 "loop_tokens": loop_tokens,  # 0: no loop
+                # the most frequent word's count per 1000 words of its thinking, None without a word of thinking
+                "top_word_density": top_word_density(text, self.tool_parser.THINK_END),
                 "action": None,
                 "parse_failure": None,
                 "outcome": None,
@@ -496,6 +509,10 @@ class PearAgentLoop(ToolAgentLoop):
         )
 
         # the state the base class returned is not used: the turn's outcome is read from what it left, in this order
+        if self.loop_stop and spans:  # the episode's first loop ends it, before any action of the turn
+            self.end_reason = EndReason.LOOP
+            return AgentState.TERMINATED
+
         if budget_spent or len(agent_data.response_mask) >= self.response_budget:  # it used up the episode's budget
             self.end_reason = EndReason.BUDGET
             return AgentState.TERMINATED
@@ -515,6 +532,53 @@ class PearAgentLoop(ToolAgentLoop):
                 return AgentState.TERMINATED
 
         return AgentState.PROCESSING_TOOLS
+
+    async def _generate(
+        self,
+        agent_data: AgentData,
+        sampling_params: dict[str, Any],
+        max_tokens: int,
+        ignore_termination: bool,
+        turn_start: int,
+    ) -> None:
+        """verl's generation of up to ``max_tokens`` tokens of the turn that begins at ``turn_start`` in the response:
+        one call, or under loop_stop calls of LOOP_CHECK_TOKENS tokens at most, the next only after one that ended at
+        its own max_tokens short of ``max_tokens`` with no token a generation ends by, and whose turn's generated
+        tokens so far (THINK_CLOSE none of them) have no loop. agent_data.response_ids are then the calls' tokens, one
+        assistant turn of one message, its parse (the base class's of each call replaced); each call's tokens, their
+        log-probs, sampler heads and mask are merged into the context as one call's would be."""
+        segment_max = self.LOOP_CHECK_TOKENS if self.loop_stop else max_tokens
+        messages_n, token_ids = len(agent_data.messages), []
+        while True:
+            call_max = min(segment_max, max_tokens - len(token_ids))
+            await super()._handle_generating_state(
+                agent_data, {**sampling_params, "max_tokens": call_max}, ignore_termination
+            )
+            token_ids += agent_data.response_ids
+            # the generation ended: short of its max_tokens, at the turn's, or at its max_tokens by a token it ends by,
+            # its last (vLLM keeps it in the tokens): a special one, as the model's EOS tokens are, or a parser's stop
+            if (
+                len(agent_data.response_ids) < call_max
+                or len(token_ids) == max_tokens
+                or agent_data.response_ids[-1] in self.tokenizer.all_special_ids
+                or agent_data.response_ids[-1] in self.tool_parser.stop_token_ids
+            ):
+                break
+            turn_n = len(agent_data.response_mask) - turn_start  # the turn's positions so far, the context's last
+            generated = np.asarray(agent_data.response_mask[turn_start:]) == 1
+            turn_ids = np.asarray(agent_data.prompt_ids[len(agent_data.prompt_ids) - turn_n :], dtype=np.int32)
+            turn_ids = turn_ids[generated]
+            if await self.loop.run_in_executor(None, loop_spans, turn_ids):
+                break
+            agent_data.assistant_turns -= 1  # the base class counts each call: the next is the same turn
+
+        if len(token_ids) > len(agent_data.response_ids):  # several calls, one generation
+            agent_data.response_ids = token_ids
+            content, agent_data.tool_calls = await self.tool_parser.extract_tool_calls(
+                token_ids, [self.tool.tool_schema]
+            )
+            del agent_data.messages[messages_n:]
+            agent_data.messages.append(self._build_assistant_message(content, agent_data))
 
     async def _handle_processing_tools_state(self, agent_data: AgentData) -> AgentState:
         with simple_timer("tool_calls", agent_data.metrics):

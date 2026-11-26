@@ -131,6 +131,7 @@ class DumpHarness:
                 "run_dir": str(run_dir),
                 "trajectory_dump": {"group_fraction": fraction},
                 "episode_frames": {"save": False},
+                "loop_stop": False,
             }
         )
         self.loop.tools = {ENV_CLASS: tool}
@@ -281,6 +282,7 @@ def test_a_dumped_episode_is_one_line_with_every_turn_s_text_action_state_outcom
             "think_tokens": len("The bowl is below."),
             "think_capped": False,
             "loop_tokens": 0,
+            "top_word_density": 250.0,  # the thinking's 4 words, none repeated
             "action": REACH,
             "parse_failure": None,
             "outcome": "reached",
@@ -297,6 +299,7 @@ def test_a_dumped_episode_is_one_line_with_every_turn_s_text_action_state_outcom
             "think_tokens": len("Close the gripper."),
             "think_capped": False,
             "loop_tokens": 0,
+            "top_word_density": 1000 / 3,
             "action": GRASP,
             "parse_failure": None,
             "outcome": "done",
@@ -308,6 +311,8 @@ def test_a_dumped_episode_is_one_line_with_every_turn_s_text_action_state_outcom
     # a replay executes the turns' native actions in order from the episode's open
     assert [action for turn in turns for action in turn["native_actions"]] == REACH_ACTIONS + GRASP_ACTIONS
     assert [report["validation"] for report in harness.reports] == [False]
+    # the behavior metrics' top-word densities, the turns' (pear.monitor.behavior.top_word_density)
+    assert [report["top_word_densities"] for report in harness.reports] == [[250.0, 1000 / 3]]
 
 
 @pytest.mark.parametrize(

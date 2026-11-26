@@ -239,12 +239,18 @@ def test_the_evaluation_launches_verl_with_its_own_runner(monkeypatch):
             "actor_rollout_ref": {
                 "rollout": {"multi_turn": {"tool_config_path": str(libero_configs / "tool_config.yaml")}}
             },
+            "loop_stop": False,
         }
     )
 
     EmbodiedEvaluation(config).run()
 
     assert launches == [(config, embodied.EmbodiedEvaluationRunner)]
+
+
+def test_an_evaluation_refuses_the_loop_stop_its_episodes_run_their_loops_out():
+    with pytest.raises(ValueError, match="loop_stop=true is a training's"):
+        EmbodiedEvaluation(OmegaConf.create({"loop_stop": True})).run()
 
 
 def test_the_replicas_load_the_policy_from_the_model_path(monkeypatch):
