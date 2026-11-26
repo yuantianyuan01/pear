@@ -34,7 +34,7 @@ HUNG_STEP_TIMEOUT_S = 1.0  # the servers' step timeout where a test hangs a step
 # and episodes marked in the file $MARKS, a line each ending with the process's pid and the time; a server serves the
 # processes the settings file next to the marks names (how many, how many start at once, each one's start in seconds,
 # the env args of a warm-up, if any, the server's own start timeout and its steps' timeout, if any, how many opens it
-# runs at once) and writes its GPUs next to them, under its pid; a start that finds the file "hang" next to the marks
+# runs at once, how many episodes a process hosts) and writes its GPUs next to them, under its pid; a start that finds the file "hang" next to the marks
 # hangs; env args or an action can crash its process, hang it, lose its scene, refuse its start, fail the env's code or
 # take a while (sleep)
 ENV = r"""
@@ -71,6 +71,10 @@ class MarkedEnv(StatefulEnv):
     @classmethod
     def max_concurrent_open_n(cls, config):
         return json.loads(Path(os.environ["MARKS"]).with_name("settings.json").read_text())["max_concurrent_open_n"]
+
+    @classmethod
+    def episodes_per_process(cls, config):
+        return json.loads(Path(os.environ["MARKS"]).with_name("settings.json").read_text())["episodes_per_process"]
 
     @classmethod
     def setup_env(cls, context):
@@ -161,12 +165,13 @@ class Servers(StartedPool):
         start_timeout_s: float | None = None,
         step_timeout_s: float | None = None,
         max_concurrent_open_n: int | None = None,
+        episodes_per_process: int = 1,
     ) -> list:
         """Starts the pool of ``server_n`` servers of MarkedEnv as the driver does, each with ``process_n`` processes,
         at most ``max_concurrent_start_n`` (default all) of them starting at once, each taking ``start_s``, after a
         warm-up of ``warm`` if given, with the servers' own START_TIMEOUT_S ``start_timeout_s`` and their STEP_TIMEOUT_S
-        ``step_timeout_s`` if given, and at most ``max_concurrent_open_n`` (default all) opens at once; makes a client after
-        it and returns the servers."""
+        ``step_timeout_s`` if given, at most ``max_concurrent_open_n`` (default all) opens at once and
+        ``episodes_per_process`` episodes a process start; makes a client after it and returns the servers."""
         settings = {
             "process_n": process_n,
             "max_concurrent_start_n": max_concurrent_start_n or process_n,
@@ -175,6 +180,7 @@ class Servers(StartedPool):
             "start_timeout_s": start_timeout_s,
             "step_timeout_s": step_timeout_s,
             "max_concurrent_open_n": max_concurrent_open_n,
+            "episodes_per_process": episodes_per_process,
         }
         self.marks_file.with_name("settings.json").write_text(json.dumps(settings))
         config = {"server_n": server_n, "log_dir": str(self.log_dir)}
@@ -241,6 +247,44 @@ def test_an_episode_keeps_its_process_from_open_to_close_and_a_fresh_process_fol
         ["ready", "a0"],
         ["open", '{"task":2}'],
     ]
+
+
+def test_a_process_hosts_its_env_s_episodes_per_process_one_after_another_then_a_fresh_process_follows(servers):
+    servers.start(episodes_per_process=2)
+
+    pids = []
+    for uid, task in (("e1", 1), ("e2", 2), ("e3", 3)):
+        pids.append(asyncio.run(servers.client.open(uid, {"task": task}))["pid"])
+        assert asyncio.run(servers.client.step(uid, {"x": task}))["pid"] == pids[-1]
+        asyncio.run(servers.client.close(uid))
+
+    assert pids[0] == pids[1] != pids[2]
+    assert [mark[:-2] for mark in servers.marks()] == [
+        ["start", "a0"],
+        ["ready", "a0"],
+        ["open", '{"task":1}'],
+        ["close"],
+        ["open", '{"task":2}'],
+        ["close"],
+        ["end", "a0"],
+        ["start", "a0"],
+        ["ready", "a0"],
+        ["open", '{"task":3}'],
+        ["close"],  # its process stays for the next episode
+    ]
+
+
+def test_a_process_whose_request_failed_ends_at_its_episode_s_close_though_it_could_host_more(servers):
+    servers.start(episodes_per_process=3)
+    opened = asyncio.run(servers.client.open("e1", {"task": 1}))
+    with pytest.raises(RuntimeError, match="ValueError: the env raised"):
+        asyncio.run(servers.client.step("e1", {"fail": True}))
+
+    asyncio.run(servers.client.close("e1"))
+    following = asyncio.run(servers.client.open("e2", {"task": 2}))
+
+    assert following["pid"] != opened["pid"]
+    assert [mark[0] for mark in servers.marks()] == ["start", "ready", "open", "close", "end", "start", "ready", "open"]
 
 
 def test_an_open_waits_for_a_free_server(servers):

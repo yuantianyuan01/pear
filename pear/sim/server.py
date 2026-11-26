@@ -53,6 +53,9 @@ class Server:
         self.processes, max_concurrent_start_n = env_class.setup_env(context)
         self.states = [ProcessState.UNAVAILABLE] * len(self.processes)
         self.episode_uids: list[str | None] = [None] * len(self.processes)
+        # the episodes each process opened since its start, and how many one start hosts before it is started anew
+        self.episode_ns = [0] * len(self.processes)
+        self.episodes_per_process = env_class.episodes_per_process(config)
         self.idle_indices: queue.Queue[int] = queue.Queue()  # the processes found idle, for the calls to acquire
         self.state_condition = threading.Condition()  # a process's daemon waits on it until nothing uses the process
         self.start_permits = threading.Semaphore(max_concurrent_start_n)  # each held from a start to its ready message
@@ -103,6 +106,7 @@ class Server:
         """Returns an idle process's reply to the open of the episode ``uid`` of ``env_args`` as the process pickled it;
         the process keeps the episode until its close."""
         index = await self._acquire(uid)
+        self.episode_ns[index] += 1
         async with self.open_permits:
             return await self._call(
                 index, {"op": StatefulEnv.OPEN_OP, "env_args": env_args}, self.env_class.OPEN_TIMEOUT_S
@@ -117,10 +121,22 @@ class Server:
         return await self._call(index, {"op": StatefulEnv.STEP_OP, "action": action}, self.env_class.STEP_TIMEOUT_S)
 
     async def close(self, uid: str) -> None:
-        """Ends the episode ``uid``: its process closes it and exits, and its daemon starts it again."""
+        """Ends the episode ``uid``: its process closes it and takes the next episode while it hosted fewer than the
+        family's episodes per process; else (or when a request of its episodes raised) it exits, and its daemon starts
+        it again."""
         index = self._index(uid)
-        if index is not None:  # (not when the episode was lost with its process)
+        if index is None:  # (the episode was lost with its process)
+            return
+        if self.episode_ns[index] >= self.episodes_per_process:
             self._restart(index)
+            return
+        try:
+            await self._call(index, {"op": StatefulEnv.CLOSE_OP}, self.env_class.CLOSE_TIMEOUT_S)
+        except EpisodeLost:  # it ended instead (after a failed request) or hung: its daemon starts it again
+            return
+        with self.state_condition:
+            self.episode_uids[index] = None
+        self._release(index)
 
     def _daemon(self, index: int, first_start: Future) -> None:
         """Keeps process ``index`` running for the server's life and resolves ``first_start`` with the outcome of its
@@ -130,6 +146,7 @@ class Server:
             # a start, then the wait for its end, again and again: a process is started anew each time it ended
             while True:
                 with self.start_permits:
+                    self.episode_ns[index] = 0
                     process.start()
                     try:
                         is_ready = process.wait_ready(self.env_class.START_TIMEOUT_S)

@@ -106,6 +106,12 @@ class BaseEnv(ABC):
         return None
 
     @classmethod
+    def episodes_per_process(cls, config: dict[str, Any]) -> int:
+        """Returns how many episodes of a stateful env one start of a simulator process hosts, one after another,
+        before its server starts it anew (by default 1: a process an episode)."""
+        return 1
+
+    @classmethod
     @abstractmethod
     def setup_env(cls, context: ServerContext) -> tuple[list[SimulatorProcess], int]:
         """Sets up the env for the server of ``context`` from the machine's variables: its simulator processes (each
@@ -184,14 +190,16 @@ class StatefulEnv(BaseEnv):
 
     CLIENT_CLASS_PATH = "pear.sim.client.StatefulClient"
     # the ops of the requests: a warm-up request (SimulatorProcess.warm_up) builds an episode as an open does, and its
-    # reply holds nothing of it
+    # reply holds nothing of it; a close request ends the episode of a process its server reuses (episodes_per_process)
     OPEN_OP = "open"
     STEP_OP = "step"
     WARM_UP_OP = "warm"
+    CLOSE_OP = "close"
     # how long an open and a step may take before the server kills the process and the episode is lost (the wait for an
     # idle process does not count)
     OPEN_TIMEOUT_S: float
     STEP_TIMEOUT_S: float
+    CLOSE_TIMEOUT_S = 300.0  # past this a close hangs: the process is killed and started again
 
     @abstractmethod
     def open(self) -> EnvResult:
@@ -207,9 +215,11 @@ class StatefulEnv(BaseEnv):
 
     @classmethod
     def run(cls, conn: Connection) -> None:
-        # one episode per process: the env its open builds; a warm-up request builds the episode, and its reply holds
-        # nothing of it
+        # the episodes of the process, one at a time: the env its open builds, until a close request closes it (the
+        # server reuses the process) or the server closes the pipe; a warm-up request builds the episode, and its reply
+        # holds nothing of it
         env = None
+        failed = False  # a request raised in the process: its state may be broken, so it ends at its episode's close
         conn.send("ready")  # past its start: its server may start the next process
 
         try:
@@ -219,6 +229,13 @@ class StatefulEnv(BaseEnv):
                 except EOFError:  # the episode's end: the server closed the pipe
                     break
 
+                if request["op"] == cls.CLOSE_OP:  # the episode's end in a process the server reuses
+                    if failed:
+                        break
+                    closing, env = env, None
+                    closing.close()  # (raising: the process ends, and its server starts it anew)
+                    conn.send({})
+                    continue
                 try:
                     if request["op"] == cls.STEP_OP:
                         reply = env.step(request["action"])
@@ -229,8 +246,10 @@ class StatefulEnv(BaseEnv):
                 except EpisodeLost:  # the env cannot go on: the process ends, and its episode is lost
                     break
                 except InvalidStart as exc:  # reported to the client, whose trajectory fails with it, its group dropped
+                    failed = True
                     reply = {"invalid_start": str(exc)}
                 except Exception:  # reported to the client, whose trajectory fails with it
+                    failed = True
                     reply = {"error": traceback.format_exc()}
 
                 conn.send(reply)
