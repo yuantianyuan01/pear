@@ -36,6 +36,10 @@ class GalaxeaDojoProcesses:
     # minutes, on copies of it: all 32 in 105 s). A process starts again only after its last start ended, so it never
     # meets itself on its cache
     RTX_SHADER_CACHE_DIR_NAME = "rtx_shader_cache"
+    # the rtx processes' cache of the renderer's derived assets (DOJO_RTX_CACHE_DIR: compact PBR textures, binary .usdc
+    # visual mesh banks and normal overlays), the server's on the machine's own disk, filled by its warm-up (its
+    # writes are atomic): galaxea_dojo puts it in the checkout's .tmp otherwise, one directory for every machine
+    RTX_CACHE_DIR_NAME = "rtx_cache"
     # an rtx process opens its own GPU's device file alone: the NVIDIA driver's Vulkan otherwise opens every GPU of the
     # machine and keeps objects on each, and the driver serializes the calls of all of a machine's processes on one
     # lock (its RM API lock, the GPUs' firmware RPCs under it): 256 rtx processes of a machine opening 64 at once
@@ -139,6 +143,7 @@ class GalaxeaDojoProcesses:
             "GIT_OPTIONAL_LOCKS": "0",
         }
         if self.renderer == "rtx":
+            variables["DOJO_RTX_CACHE_DIR"] = str(self.local_dir / self.RTX_CACHE_DIR_NAME)
             variables["LD_PRELOAD"] = str(self.local_dir / "nvidia_one_gpu.so")
             variables["GALAXEA_DOJO_NVIDIA_MINOR"] = self.gpu_minors[gpu]
         return variables

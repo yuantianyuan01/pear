@@ -144,6 +144,9 @@ def test_every_rtx_process_starts_from_its_own_copy_of_the_warm_up_s_shader_cach
     caches = [Path(process.variables["OVRTX_SHADER_CACHE_PATH"]) for process in processes]
     assert caches == [warm_up_cache.parent / process.name for process in processes]  # one a process
     assert all((cache / "GLCache" / "pipelines.bin").read_bytes() == b"compiled" for cache in caches)
+    # the renderer's derived assets: the server's own cache on the machine's disk, filled by the warm-up
+    rtx_cache = str(setup.local_dir / GalaxeaDojoProcesses.RTX_CACHE_DIR_NAME)
+    assert {process.variables["DOJO_RTX_CACHE_DIR"] for process in [*setup.warm_ups, *processes]} == {rtx_cache}
 
 
 def test_an_rtx_process_opens_the_device_file_of_its_own_gpu_alone(setup):
@@ -191,6 +194,7 @@ def test_the_warp_renderer_runs_galaxea_dojo_s_checkout_alone_on_the_path(setup)
     assert processes[0].variables["GALAXEA_DOJO_RENDERER"] == "warp"
     assert "OVRTX_SHADER_CACHE_PATH" not in processes[0].variables  # no driver shader cache of its own
     assert "LD_PRELOAD" not in processes[0].variables  # nor the one-GPU shim, which is for the rtx renderer
+    assert "DOJO_RTX_CACHE_DIR" not in processes[0].variables
     assert setup.warm_ups[0].variables["CUDA_VISIBLE_DEVICES"] == "1"  # its warm-up sees every GPU: GPU 1 by index
     assert FakeMps.started == [1, 1]  # a warp process opens one MPS client: 32 processes a daemon
     assert processes[33].variables["CUDA_MPS_PIPE_DIRECTORY"].endswith("-g1-1")
