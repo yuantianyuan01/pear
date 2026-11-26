@@ -24,8 +24,8 @@ class GalaxeaDojoRobot:
     SCHEMA: dict[str, tuple[str, ...]]
     CLOCK_SCHEMA = {"clock": ("time",)}
     POSE_FRAME: str  # the frame of its tool poses in its tool-pose and velocity actions (RobotBinding.tool_pose)
-    # whether its velocity action (eef) steps from the measured tool pose: one that integrates its orientation target
-    # takes the tool-pose action (eef_pose) only
+    # whether its velocity action (vel_eef) steps from the measured tool pose: one that integrates its orientation
+    # target takes the tool-pose action only
     EEF_FROM_MEASURED_POSE: bool
     OPEN_WIDTH_CM: float  # a gripper's width when open
     CAMERA_NAME_BY_KEY: dict[str, str]  # its cameras' frames in a task's observation -> the names the model reads
@@ -91,7 +91,7 @@ class FrankaRobot(GalaxeaDojoRobot):
     TOOL_BY_SIDE = {"": "pinch"}
     SCHEMA = {"arm": ("x", "y", "z", "roll", "pitch", "yaw"), "gripper": ("width",), **GalaxeaDojoRobot.CLOCK_SCHEMA}
     POSE_FRAME = "base"
-    EEF_FROM_MEASURED_POSE = True  # its eef action is one IK step from the measured pose (FrankaRelativeMotion)
+    EEF_FROM_MEASURED_POSE = True  # its vel_eef action is one IK step from the measured pose (FrankaRelativeMotion)
     PAD_BODIES = ("left_pad", "right_pad")  # the finger pads' bodies
     PAD_GAP_CLOSED_M = 0.015  # the pad bodies' distance with the fingers closed on nothing: a width of 0
     OPEN_WIDTH_CM = 8.4
@@ -138,7 +138,7 @@ class ArxX5Robot(GalaxeaDojoRobot):
         **GalaxeaDojoRobot.CLOCK_SCHEMA,
     }
     POSE_FRAME = "environment"
-    EEF_FROM_MEASURED_POSE = False  # its eef action integrates its orientation target
+    EEF_FROM_MEASURED_POSE = False  # its velocity action integrates its orientation target
     # takes the environment's vectors to the robot frame's: its x (forward) is the environment's +y, its y (left) -x
     ENV_TO_ROBOT = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
     # the robot frame's origin in robot axes: midway between the arms' bases (galaxea_dojo's DEFAULT_X5_MOUNTS)

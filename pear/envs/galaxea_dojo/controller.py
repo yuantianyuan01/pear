@@ -85,8 +85,9 @@ class MotionController:
     tool the action moves follows waypoints toward its goal at a constant speed until it reaches it or stops short,
     every gripper it sets opens or closes all the way, every other tool holds where its last move left it, and the
     action lasts at least its change of the clock's time (a wait, the robot holding still once its moves are done). The
-    waypoints go to the task's tool-pose action (eef_pose) or, for a robot whose velocity action steps from the measured
-    pose, its velocity action (eef) as the velocities that take the tool to them in one control step."""
+    waypoints go to the task's tool-pose action (abs_eef; eef_pose before galaxea_dojo renamed its modes) or, for a robot
+    whose velocity action steps from the measured pose, its velocity action (vel_eef) as the velocities that take the
+    tool to them in one control step."""
 
     # how an action ended: every goal reached, an arm or a gripper stopped short of its goal, the episode ended in it
     OUTCOMES = ("reached", "stopped", "done")
@@ -115,8 +116,13 @@ class MotionController:
     OPEN_AT_HIGH = ("zero_closed_one_open", "minus_one_closed_plus_one_open")
     # the frame of the tool poses (RobotBinding.tool_pose) of each frame of the action layout's channels
     POSE_FRAME_BY_CHANNEL_FRAME = {"robot/base": "base", "environment": "environment"}
-    # the action layout's channel names of a tool's position and orientation, by action mode
-    POSE_CHANNELS_BY_MODE = {"eef_pose": ("position", "orientation"), "eef": ("translation", "rotation")}
+    # the action layout's channel names of a tool's position and orientation, by action mode: the tool pose (abs_eef,
+    # and eef_pose of the galaxea_dojo checkouts before 4b82a12's rename, the ARX's) or the velocity (vel_eef)
+    POSE_CHANNELS_BY_MODE = {
+        "abs_eef": ("position", "orientation"),
+        "eef_pose": ("position", "orientation"),
+        "vel_eef": ("translation", "rotation"),
+    }
 
     def __init__(self, env: Any, robot: type[GalaxeaDojoRobot]) -> None:
         self.env = env  # the episode's galaxea_dojo env (gym.make, one world), reset
@@ -126,8 +132,8 @@ class MotionController:
         self.mode = layout.mode
         if self.mode not in self.POSE_CHANNELS_BY_MODE:
             raise ValueError(f"the action mode {self.mode} sets no tool pose")
-        if self.mode == "eef" and not robot.EEF_FROM_MEASURED_POSE:
-            raise ValueError(f"{robot.TYPE}'s velocity action integrates its targets: its tasks need eef_pose")
+        if self.mode == "vel_eef" and not robot.EEF_FROM_MEASURED_POSE:
+            raise ValueError(f"{robot.TYPE}'s velocity action integrates its targets: its tasks need the tool pose")
         tools = [tool.name for tool in unwrapped.robot_definition.tools]
         if sorted(tools) != sorted(robot.TOOL_BY_SIDE.values()):
             raise ValueError(f"the robot's tools {tools} are not {robot.TYPE}'s {list(robot.TOOL_BY_SIDE.values())}")
@@ -309,7 +315,7 @@ class MotionController:
         row = np.zeros(self.low.shape[0])
         for tool, (position, rotation) in targets.items():
             position_part, orientation_part, gripper_part = self.slices[tool]
-            if self.mode == "eef_pose":
+            if self.mode != "vel_eef":  # the tool pose
                 row[position_part] = position
                 row[orientation_part] = Rotations.matrix_to_axis_angle(rotation)
             else:  # the velocities that take the measured pose to the target in one control step, scaled into bounds

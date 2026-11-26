@@ -17,7 +17,11 @@ class Layout:
     """galaxea_dojo's ActionLayout of a robot's tools in one mode, as the controller reads it: per tool a position,
     an orientation and a gripper channel, in that order."""
 
-    POSE_NAMES = {"eef_pose": ("position", "orientation"), "eef": ("translation", "rotation")}
+    POSE_NAMES = {
+        "abs_eef": ("position", "orientation"),
+        "eef_pose": ("position", "orientation"),  # the ARX's checkout's name of the tool pose
+        "vel_eef": ("translation", "rotation"),
+    }
 
     def __init__(self, mode: str, tools: list[str], frame: str, convention: str) -> None:
         self.mode = mode
@@ -56,7 +60,7 @@ class Env:
         layout = Layout(mode, tools, frame, convention)
         size = sum(layout.channels.values())
         low, high = np.full(size, -10.0), np.full(size, 10.0)
-        if mode == "eef":  # velocities: m/s and rad/s
+        if mode == "vel_eef":  # velocities: m/s and rad/s
             for tool in tools:
                 prefix = "" if len(tools) == 1 else f"{tool}."
                 low[layout.slice(prefix + "translation")], high[layout.slice(prefix + "translation")] = -0.3, 0.3
@@ -112,7 +116,7 @@ class Env:
             first, second = layout.POSE_NAMES[layout.mode]
             target_a, target_b = row[layout.slice(prefix + first)], row[layout.slice(prefix + second)]
             position, rotation = self.poses[tool]
-            if layout.mode == "eef_pose":
+            if layout.mode != "vel_eef":  # the tool pose
                 position, rotation = target_a.copy(), Rotations.axis_angle_to_matrix(target_b)
             else:
                 position = position + target_a * self.unwrapped.step_dt
@@ -141,7 +145,7 @@ class Env:
         return (0.0, 1.0) if convention in MotionController.OPEN_AT_LOW else (1.0, 0.0)
 
 
-def franka(mode: str = "eef_pose", convention: str = "zero_open_one_closed") -> Env:
+def franka(mode: str = "abs_eef", convention: str = "zero_open_one_closed") -> Env:
     return Env(FrankaRobot, mode, convention, {"pinch": (np.array([0.4, 0.0, 0.3]), DOWN)})
 
 
@@ -275,7 +279,7 @@ def test_an_action_ends_with_the_episode():
 
 
 def test_the_velocity_action_stays_within_its_bounds_and_reaches_the_goal():
-    env = franka(mode="eef", convention="minus_one_open_plus_one_closed")
+    env = franka(mode="vel_eef", convention="minus_one_open_plus_one_closed")
     controller = MotionController(env, FrankaRobot)
 
     outcome = controller.move(action(FrankaRobot, arm__x=10.0, arm__yaw=0.5))
@@ -289,9 +293,9 @@ def test_the_velocity_action_stays_within_its_bounds_and_reaches_the_goal():
 
 def test_a_robot_whose_velocity_action_integrates_its_targets_needs_the_tool_pose_action():
     env = arx()
-    env.unwrapped.action_layout.mode = "eef"
+    env.unwrapped.action_layout.mode = "vel_eef"
 
-    with pytest.raises(ValueError, match="eef_pose"):
+    with pytest.raises(ValueError, match="need the tool pose"):
         MotionController(env, ArxX5Robot)
 
 

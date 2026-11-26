@@ -47,8 +47,9 @@ class GalaxeaDojoEnv(StatefulEnv):
     # the opens a server runs at once, by renderer: an rtx open's first frame takes about 50 CPU seconds, and 32 at once
     # on one GPU took up to 10 min (one 1,600 CPU seconds) where 16 at once took about a minute; warp's are not capped
     MAX_CONCURRENT_OPEN_N = {"warp": None, "rtx": 8}
-    # the action modes the class drives, by preference: the tool pose, else the velocity (MotionController)
-    ACTION_MODES = ("eef_pose", "eef")
+    # the action modes the class drives, by preference: the tool pose, else the velocity (MotionController), by
+    # galaxea_dojo's names since 4b82a12
+    ACTION_MODES = ("abs_eef", "vel_eef")
     # galaxea_dojo's run records (RunSession) go to the checkout's outputs/, where each process keeps its own until its
     # close
     RUN_DIR = "outputs/pear"
@@ -372,6 +373,8 @@ class GalaxeaDojoArxEnv(GalaxeaDojoEnv):
     SCHEMA = ArxX5Robot.SCHEMA
     CAMERAS = tuple(ArxX5Robot.CAMERA_NAME_BY_KEY.values())  # those a task may render; a result names its own
     WARM_UP_EPISODES = ({"task": "Robodojo-StackBowls-v0", "reset_point": "eval_layout", "seed": 0},)  # eef_pose
+    # its tasks are on galaxea_dojo's dev-pear-yty, before the action modes' rename: its tool pose is eef_pose
+    ACTION_MODES = ("eef_pose",)
     LOG_KEYS = ("env_end_reason", "process_score")
 
     def _result(self, action: dict[str, Any] | None, outcome: str | None) -> EnvResult:

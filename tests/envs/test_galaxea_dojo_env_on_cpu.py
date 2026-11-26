@@ -98,7 +98,9 @@ def galaxea_dojo(monkeypatch, tmp_path):
     ``galaxea_dojo.env`` the env its make returns, ``galaxea_dojo.made`` the make's arguments and
     ``galaxea_dojo.configured`` its make_config's."""
     state = types.SimpleNamespace(
-        configuration=types.SimpleNamespace(robot_type="franka_robotiq", action_modes=("eef", "eef_pose", "joint")),
+        configuration=types.SimpleNamespace(
+            robot_type="franka_robotiq", action_modes=("vel_eef", "abs_eef", "vel_joint")
+        ),
         env=GymEnv("franka_robotiq", ["rgb", "wrist_rgb"], info()),
         made=None,
         configured=None,
@@ -134,6 +136,8 @@ def galaxea_dojo(monkeypatch, tmp_path):
 
 
 FRANKA_ARGS = {"task": "Manipulate-v0", "reset_point": "initial", "seed": 3, "mode": "move"}
+# the ARX's tasks are on galaxea_dojo's dev-pear-yty, with the action modes' names before 4b82a12
+ARX_ACTION_MODES = ("eef", "eef_pose", "joint")
 FRANKA_ACTION = {"arm": {"z": -1.0}, "gripper": {"width": 0.0}, "clock": {"time": 0.0}}
 
 
@@ -147,7 +151,7 @@ def test_an_episode_runs_on_galaxea_dojo_s_env_of_its_task(galaxea_dojo):
     env.close()
 
     task, options = galaxea_dojo.made
-    assert task == "Manipulate-v0" and options["action_mode"] == "eef_pose"  # the tool pose before the velocity
+    assert task == "Manipulate-v0" and options["action_mode"] == "abs_eef"  # the tool pose before the velocity
     assert options["num_envs"] == 1 and options["seed"] == 3 and options["reset_point"] == "initial"
     # the episode's settings of the task's config, in its config and its env alike
     assert options["mode"] == "move" and galaxea_dojo.configured == ("Manipulate-v0", 1, {"mode": "move"})
@@ -223,12 +227,12 @@ def test_a_record_another_process_removed_first_does_not_fail_the_open(galaxea_d
 
 
 def test_a_task_of_the_velocity_action_only_runs_in_it(galaxea_dojo):
-    galaxea_dojo.configuration.action_modes = ("eef", "joint")
+    galaxea_dojo.configuration.action_modes = ("vel_eef", "vel_joint")
     galaxea_dojo.env.unwrapped.instructions = ["put the bottle on the shelf"]
 
     GalaxeaDojoFrankaEnv(**FRANKA_ARGS).open()
 
-    assert galaxea_dojo.made[1]["action_mode"] == "eef"
+    assert galaxea_dojo.made[1]["action_mode"] == "vel_eef"
 
 
 def test_an_episode_names_only_the_cameras_its_task_renders(galaxea_dojo):
@@ -304,7 +308,7 @@ def test_a_task_of_another_robot_is_refused(galaxea_dojo):
 
 
 def test_a_task_without_a_tool_pose_action_is_refused(galaxea_dojo):
-    galaxea_dojo.configuration.action_modes = ("joint",)
+    galaxea_dojo.configuration.action_modes = ("vel_joint",)
 
     with pytest.raises(ValueError, match="takes none of"):
         GalaxeaDojoFrankaEnv(**FRANKA_ARGS).open()
@@ -333,6 +337,7 @@ def test_the_action_that_ends_the_episode_reads_done_with_its_end(galaxea_dojo, 
 
 def test_an_initial_scene_the_task_finds_invalid_refuses_the_start(galaxea_dojo):
     galaxea_dojo.configuration.robot_type = "arx_x5"
+    galaxea_dojo.configuration.action_modes = ARX_ACTION_MODES
     galaxea_dojo.env = GymEnv("arx_x5", ["cam_head"], info(instruction=["stack the bowls"], reset_invalid=True))
 
     with pytest.raises(InvalidStart, match="invalid initial scene"):
@@ -354,6 +359,7 @@ def test_a_staged_start_that_fell_back_to_the_first_reset_point_refuses_the_star
 def test_an_episode_that_ends_with_no_flag_set_never_started(galaxea_dojo):
     # a RoboDojo layout that would not settle truncates the episode: none of the task's flags tells its end
     galaxea_dojo.configuration.robot_type = "arx_x5"
+    galaxea_dojo.configuration.action_modes = ARX_ACTION_MODES
     galaxea_dojo.env = GymEnv("arx_x5", ["cam_head"], info(instruction=["stack the bowls"], reset_invalid=False))
     env = GalaxeaDojoArxEnv(task="Robodojo-StackBowls-v0", reset_point="eval_layout", seed=0)
     env.open()
@@ -367,6 +373,7 @@ def test_a_world_its_task_invalidates_mid_episode_refuses_the_start(galaxea_dojo
     # MakeKong's scripted opponent failed its move: galaxea_dojo truncates the episode as a timeout, and the world's
     # reset in the same control step clears the flag for the next world
     galaxea_dojo.configuration.robot_type = "arx_x5"
+    galaxea_dojo.configuration.action_modes = ARX_ACTION_MODES
     galaxea_dojo.env = GymEnv("arx_x5", ["cam_head"], info(instruction=["declare a kong"], reset_invalid=False))
     env = GalaxeaDojoArxEnv(task="Robodojo-MakeKong-v0", reset_point="eval_layout", seed=0)
     env.open()
@@ -402,6 +409,7 @@ def test_a_world_s_own_time_limit_is_the_episode_s(galaxea_dojo):
 
 def test_the_arx_s_results_carry_the_task_s_progress(galaxea_dojo):
     galaxea_dojo.configuration.robot_type = "arx_x5"
+    galaxea_dojo.configuration.action_modes = ARX_ACTION_MODES
     galaxea_dojo.env = GymEnv(
         "arx_x5", ["cam_head", "cam_left_wrist", "cam_right_wrist"], info(instruction=["stack the bowls"])
     )
@@ -411,6 +419,7 @@ def test_the_arx_s_results_carry_the_task_s_progress(galaxea_dojo):
     Controller.info = info(process_score=0.25)
     step_result = env.step({})
 
+    assert galaxea_dojo.made[1]["action_mode"] == "eef_pose"
     assert open_result["process_score"] is None and step_result["process_score"] == 0.25
     assert open_result["cameras"] == ["head", "left_wrist", "right_wrist"]
 
