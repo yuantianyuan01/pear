@@ -138,6 +138,9 @@ class PearAgentLoop(ToolAgentLoop):
         for restart in range(self.MAX_RESTARTS + 1):
             self.episode, self.end_reason = Episode(json.loads(kwargs["extra_info"]["env"])), None
             self.turns, self.turn_coords, self.loop_spans = [], [], []
+            # by turn, the video of the call its action made, of a family whose steps record one (EnvResult's
+            # "video": mp4 bytes): the frames file's alone, never the conversation's, the call log's or the dump's
+            self.turn_videos: dict[int, bytes] = {}
             try:
                 output = await super().run(sampling_params, **kwargs)
                 break
@@ -318,7 +321,9 @@ class PearAgentLoop(ToolAgentLoop):
         """Writes the episode's frames file at ``path``, once and whole (one write of the finished zip, no temporary
         file: on RapidFS a renamed file's old name comes back, a copy of it, seconds later): a zip of each frame
         the model decided on, ``<turn>_<camera>.jpg`` (turn 0 the initial observation's), and episode.json: ``episode``
-        with ``turns``, each turn's cameras and their files in the order the model read them. Returns "saved", or
+        with ``turns``, each turn's cameras and their files in the order the model read them, and the video of the
+        call a turn's action made, ``<turn>_video.mp4`` (its turn's "video"), of a family whose steps record one.
+        Returns "saved", or
         "failed" when the storage refused it (logged as FRAMES_WRITE_FAILED: a diagnostic never ends a healthy run).
         Any error of building the file is the code's (a frame without its camera's label, one the encoder refuses as
         PIL's OSError for an RGBA frame, observations that are not the turns'), which every episode would hit: it ends
@@ -348,7 +353,11 @@ class PearAgentLoop(ToolAgentLoop):
                         frame = io.BytesIO()
                         block["image"].save(frame, format=self.FRAME_FORMAT, **self.FRAME_OPTIONS)
                         archive.writestr(files[-1], frame.getvalue())
-                    turns.append({"turn": turn, "cameras": cameras, "files": files})
+                    entry = {"turn": turn, "cameras": cameras, "files": files}
+                    if turn in self.turn_videos:  # the video of the call this turn's action made
+                        entry["video"] = f"{turn:03d}_video.mp4"
+                        archive.writestr(entry["video"], self.turn_videos[turn])
+                    turns.append(entry)
                 archive.writestr("episode.json", json.dumps({**episode, "turns": turns}))
         except Exception as exc:
             fault = f"the frames file of episode {episode['episode_uid']} of {episode['env_class']} failed: {exc!r}"
@@ -610,6 +619,10 @@ class PearAgentLoop(ToolAgentLoop):
         self.episode.update(result)
         self.seen_state = result["state"]
         self.turns[-1].update(outcome=result["outcome"], executed=result["executed"], native_actions=result["actions"])
+        if "video" in result:  # a family whose steps record their control steps' frames (galaxea_dojo's)
+            if not isinstance(result["video"], bytes) or not result["video"]:
+                raise TypeError(f"{env_class.__name__}'s step video is {type(result['video']).__name__}, not mp4 bytes")
+            self.turn_videos[len(self.turns) - 1] = result["video"]
 
         if self.episode.done:
             self.end_reason = EndReason.ENV

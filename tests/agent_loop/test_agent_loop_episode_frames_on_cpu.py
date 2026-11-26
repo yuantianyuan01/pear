@@ -386,3 +386,66 @@ def test_a_trajectory_restarted_mid_way_keeps_the_frames_of_its_last_episode_alo
     # the lost episode's first observation came first; the file holds the last episode's two
     assert len(tool.frames) == 3 * len(LIBERO_LIKE.CAMERAS)
     assert frames == [encoded(frame) for frame in tool.frames[len(LIBERO_LIKE.CAMERAS) :]]
+
+
+class VideoTool(FramedTool):
+    """A tool of a family whose steps record their control steps' frames: each step's result carries its call's video
+    (mp4 bytes, here a distinct stand-in per call), its open's none."""
+
+    def __init__(self, env_class: types.SimpleNamespace, video=None) -> None:
+        super().__init__(env_class)
+        self.videos: list[bytes] = []  # every step's video, in order
+        self.video = video  # a step's video in place of the stand-ins
+
+    async def step(self, episode: Episode, action: dict) -> tuple[list[dict] | None, dict]:
+        content, result = await super().step(episode, action)
+        video = self.video if self.video is not None else b"\x00\x00\x00\x18ftypmp42" + bytes([len(self.videos)]) * 64
+        self.videos.append(video)
+        return content, {**result, "video": video}
+
+
+def test_a_step_s_video_goes_into_the_frames_file_under_the_turn_whose_action_made_it(monkeypatch, tmp_path):
+    tool = VideoTool(TWO_ARM)
+    harness = FramesHarness(monkeypatch, tmp_path, tool)
+
+    harness.run(env_args={"task": "Manipulate-v0", "reset_point": "pre_grasp", "seed": 3})
+
+    [path] = frames_files(tmp_path)
+    with zipfile.ZipFile(path) as archive:
+        episode = json.loads(archive.read("episode.json"))
+        names = archive.namelist()
+        videos = [archive.read(f"{turn:03d}_video.mp4") for turn in range(2)]
+    # turn k's video is the call its action made: the first action's, then the second's (which ended the episode)
+    assert [turn["video"] for turn in episode["turns"]] == ["000_video.mp4", "001_video.mp4"]
+    assert videos == tool.videos
+    assert sorted(names) == sorted(
+        ["episode.json", "000_video.mp4", "001_video.mp4"]
+        + [name for turn in episode["turns"] for name in turn["files"]]
+    )
+    # the videos are the frames file's alone: no observation carries them (the conversation's), no turn record (the
+    # dump's, the turn log's)
+    assert all(block["type"] in ("text", "image") for blocks in harness.loop.observations for block in blocks)
+    assert all("video" not in turn for turn in harness.loop.turns)
+    assert harness.faults == []
+
+
+def test_a_turn_whose_action_made_no_call_has_no_video(monkeypatch, tmp_path):
+    tool = VideoTool(LIBERO_LIKE)
+    harness = FramesHarness(monkeypatch, tmp_path, tool)
+
+    harness.run()
+    harness.loop.turn_videos.pop(1)  # as a turn ended by a loop or a parse failure: its action made no call
+    harness.loop._write_frames(str(tmp_path / "again.zip"), {"episode_uid": "again", "env_class": "FramedEnv"})
+
+    with zipfile.ZipFile(tmp_path / "again.zip") as archive:
+        episode = json.loads(archive.read("episode.json"))
+        names = archive.namelist()
+    assert [("video" in turn) for turn in episode["turns"]] == [True, False]
+    assert "001_video.mp4" not in names
+
+
+def test_a_step_video_that_is_not_mp4_bytes_is_the_family_s_error(monkeypatch, tmp_path):
+    harness = FramesHarness(monkeypatch, tmp_path, VideoTool(LIBERO_LIKE, video="not bytes"))
+
+    with pytest.raises(TypeError, match="not mp4 bytes"):
+        harness.run()
