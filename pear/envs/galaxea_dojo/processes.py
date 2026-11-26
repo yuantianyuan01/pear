@@ -14,6 +14,7 @@ from pear.envs.galaxea_dojo.mps import MPSDaemon
 from pear.sim.env import StatefulEnv
 from pear.sim.process import SimulatorProcess
 from pear.sim.schemas import ServerContext
+from pear.utils.system_utils import host_pid
 
 
 class GalaxeaDojoProcesses:
@@ -48,6 +49,13 @@ class GalaxeaDojoProcesses:
     # files as a device cgroup granting one GPU does
     NVIDIA_ONE_GPU_SHIM = Path(__file__).with_name("nvidia_one_gpu.c")
     NVIDIA_GPUS_DIR = Path("/proc/driver/nvidia/gpus")  # the driver's facts of each GPU, by its PCI bus id
+    NVIDIA_VERSION_FILE = Path("/proc/driver/nvidia/version")  # the kernel driver's version
+    # the warm caches' seeds on the shared disk (GALAXEA_DOJO_CACHE_SEEDS; unset: none), one by renderer, GPU model,
+    # driver and galaxea_dojo commit: a server copies its seed into its caches instead of warming up (Warp's kernels,
+    # the rtx pipelines and derived assets: 8 minutes cold, seconds from a seed), and once warmed up it publishes its
+    # caches as the seed, complete or not at all (renamed into place)
+    CACHE_SEEDS_VARIABLE = "GALAXEA_DOJO_CACHE_SEEDS"
+    SEED_COMPLETE = "complete"  # a seed's last file: its host and time
     OMP_THREAD_N = 1  # a process's OpenMP threads
     # a process's OpenUSD (pxr.Work) threads: unset, its TBB pool takes every core of the machine (179 workers on 180
     # cores) and spins between USD's small tasks, 85-90% of a build's CPU (a Microwave build alone: warp 152 CPU s, 13
@@ -111,9 +119,51 @@ class GalaxeaDojoProcesses:
             )
         # where galaxea_dojo writes its run records: the checkout's outputs/, or the machine's directory it links to
         (self.root / "outputs").resolve().mkdir(parents=True, exist_ok=True)
-        self._warm_up()
+        seed = self._cache_seed()
+        if seed is not None and (seed / self.SEED_COMPLETE).exists():
+            for name in self._seeded_caches():
+                if (seed / name).is_dir():
+                    shutil.copytree(seed / name, self.local_dir / name, dirs_exist_ok=True)
+            self.context.log(f"seeded the caches from {seed}")
+        else:
+            self._warm_up()
+            if seed is not None:
+                self._publish_seed(seed)
 
         return self._processes(), self.MAX_CONCURRENT_START_N
+
+    def _seeded_caches(self) -> list[str]:
+        """The caches a seed holds, by their paths under the server's local directory."""
+        if self.renderer == "rtx":
+            return [self.WARP_CACHE_DIR_NAME, f"{self.RTX_SHADER_CACHE_DIR_NAME}/warm-up", self.RTX_CACHE_DIR_NAME]
+        return [self.WARP_CACHE_DIR_NAME]
+
+    def _cache_seed(self) -> Path | None:
+        """The seed of the server's caches (renderer, GPU model, driver, galaxea_dojo commit), None without seeds."""
+        if self.CACHE_SEEDS_VARIABLE not in os.environ:
+            return None
+        bus = sorted(self.NVIDIA_GPUS_DIR.iterdir())[self.context.gpu_ids[0]]  # NVML's order: the PCI bus ids'
+        model = re.search(r"Model:\s*(.+)", (bus / "information").read_text()).group(1).strip().replace(" ", "_")
+        driver = re.search(r"Kernel Module.*?\s(\d+\.\d+(?:\.\d+)?)\s", self.NVIDIA_VERSION_FILE.read_text()).group(1)
+        commit = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        return Path(os.environ[self.CACHE_SEEDS_VARIABLE]) / f"{self.renderer}-{model}-{driver}-{commit}"
+
+    def _publish_seed(self, seed: Path) -> None:
+        """Publishes the server's warm caches as ``seed``, unless another server did first."""
+        staging = seed.with_name(f".{seed.name}.{host_pid()}")
+        staging.mkdir(parents=True)
+        for name in self._seeded_caches():
+            if (self.local_dir / name).is_dir():
+                shutil.copytree(self.local_dir / name, staging / name)
+        (staging / self.SEED_COMPLETE).write_text(f"{self.host} {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        try:
+            staging.rename(seed)  # a directory there already: another server's
+        except OSError:
+            shutil.rmtree(staging)
+            return
+        self.context.log(f"published the caches as {seed}")
 
     def variables(self, gpu: int, mps_daemon: MPSDaemon | None) -> dict[str, str]:
         """The variables of a process on GPU ``gpu`` (with the MPS daemon ``mps_daemon``, if any); raises ValueError

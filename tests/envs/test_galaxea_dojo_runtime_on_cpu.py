@@ -63,6 +63,9 @@ class Setup:
             (gpus / bus).mkdir(parents=True)
             (gpus / bus / "information").write_text(f"Model: \t\t NVIDIA B20Z\nDevice Minor: \t {minor}\n")
         monkeypatch.setattr(GalaxeaDojoProcesses, "NVIDIA_GPUS_DIR", gpus)
+        version = tmp_path / "nvidia_version"
+        version.write_text("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.159.04  Release Build\n")
+        monkeypatch.setattr(GalaxeaDojoProcesses, "NVIDIA_VERSION_FILE", version)
         self.warm_ups: list[SimulatorProcess] = []
         self.requests: list[dict] = []
         self.replies: list[dict] = []
@@ -127,6 +130,40 @@ def test_a_server_warms_up_every_action_mode_on_its_gpu_by_index_before_any_proc
         )
         assert "CUDA_MPS_PIPE_DIRECTORY" not in warm_up.variables
     assert FakeMps.started  # the processes' daemons only after the warm-up
+
+
+def test_a_server_publishes_its_warm_caches_as_their_seed_and_the_next_server_copies_it_instead_of_warming_up(
+    setup, monkeypatch, tmp_path
+):
+    def warm_up_reply(process, request, timeout):  # the warm-up compiles Warp's kernels and the renderer's pipelines
+        Path(process.variables["WARP_CACHE_PATH"], "kernel.bin").write_text("kernel")
+        Path(process.variables["OVRTX_SHADER_CACHE_PATH"], "pipelines.bin").write_text("pipelines")
+        Path(process.variables["DOJO_RTX_CACHE_DIR"]).mkdir(exist_ok=True)
+        Path(process.variables["DOJO_RTX_CACHE_DIR"], "texture.png").write_text("texture")
+        return pickle.dumps({})
+
+    monkeypatch.setattr(SimulatorProcess, "call", warm_up_reply)
+    monkeypatch.setenv("GALAXEA_DOJO_CACHE_SEEDS", str(tmp_path / "seeds"))
+    git = ["git", "-C", str(setup.root), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "galaxea_dojo"], check=True)
+    commit = subprocess.run([*git, "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+    GalaxeaDojoFrankaEnv.setup_env(setup.context)
+    seed = tmp_path / "seeds" / f"rtx-NVIDIA_B20Z-580.159.04-{commit}"
+    assert len(setup.warm_ups) == len(GalaxeaDojoFrankaEnv.WARM_UP_EPISODES)
+    assert (seed / "warp" / "kernel.bin").read_text() == "kernel"
+    assert (seed / GalaxeaDojoProcesses.RTX_SHADER_CACHE_DIR_NAME / "warm-up" / "pipelines.bin").exists()
+    assert (seed / GalaxeaDojoProcesses.RTX_CACHE_DIR_NAME / "texture.png").exists()
+    assert (seed / GalaxeaDojoProcesses.SEED_COMPLETE).exists() and list(seed.parent.iterdir()) == [seed]
+
+    setup.warm_ups.clear()
+    processes, _ = GalaxeaDojoFrankaEnv.setup_env(setup.context)  # the next server on the machine's GPU 1
+    assert setup.warm_ups == []  # no warm-up: its caches come from the seed
+    assert (setup.local_dir / "warp" / "kernel.bin").read_text() == "kernel"
+    assert (Path(processes[0].variables["OVRTX_SHADER_CACHE_PATH"]) / "pipelines.bin").read_text() == "pipelines"
+    assert (Path(processes[0].variables["DOJO_RTX_CACHE_DIR"]) / "texture.png").exists()
+    assert any("seeded the caches" in line for line in setup.server_log)
 
 
 def test_every_rtx_process_starts_from_its_own_copy_of_the_warm_up_s_shader_cache(setup, monkeypatch):
