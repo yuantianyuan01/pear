@@ -233,3 +233,8 @@ def test_a_machine_that_set_another_code_path_is_refused(setup, monkeypatch):
 def test_a_server_runs_eight_rtx_opens_at_once_and_warp_opens_uncapped():
     assert GalaxeaDojoFrankaEnv.max_concurrent_open_n({"renderer": "rtx"}) == 8
     assert GalaxeaDojoFrankaEnv.max_concurrent_open_n({"renderer": "warp"}) is None
+
+
+def test_an_rtx_process_hosts_16_episodes_one_after_another_and_a_warp_process_one():
+    assert GalaxeaDojoFrankaEnv.episodes_per_process({"renderer": "rtx"}) == 16
+    assert GalaxeaDojoFrankaEnv.episodes_per_process({"renderer": "warp"}) == 1

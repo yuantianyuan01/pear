@@ -47,6 +47,12 @@ class GalaxeaDojoEnv(StatefulEnv):
     # the opens a server runs at once, by renderer: an rtx open's first frame takes about 50 CPU seconds, and 32 at once
     # on one GPU took up to 10 min (one 1,600 CPU seconds) where 16 at once took about a minute; warp's are not capped
     MAX_CONCURRENT_OPEN_N = {"warp": None, "rtx": 8}
+    # the episodes a process hosts one after another, by renderer: an rtx process's start (its CUDA context and renderer)
+    # and exit take ~11,000 NVIDIA RM calls, which the driver serializes on one lock for the whole machine, so a machine
+    # of 8 GPUs x 16 processes opened a median 99 s against 22 s on one GPU; a reused process's next episodes take
+    # ~4,500 (a median 44 s there, 11 s on one GPU). Its host and GPU memory grow ~70 and ~120 MB an episode: it starts
+    # anew after 16. warp's processes make few RM calls (~650 a start, ~20 an episode after) and keep a process each
+    EPISODES_PER_PROCESS = {"warp": 1, "rtx": 16}
     # the action modes the class drives, by preference: the tool pose, else the velocity (MotionController), by
     # galaxea_dojo's names since 4b82a12
     ACTION_MODES = ("abs_eef", "vel_eef")
@@ -85,6 +91,10 @@ class GalaxeaDojoEnv(StatefulEnv):
     @classmethod
     def max_concurrent_open_n(cls, config: dict[str, Any]) -> int | None:
         return cls.MAX_CONCURRENT_OPEN_N[config["renderer"]]
+
+    @classmethod
+    def episodes_per_process(cls, config: dict[str, Any]) -> int:
+        return cls.EPISODES_PER_PROCESS[config["renderer"]]
 
     @classmethod
     def setup_env(cls, context: ServerContext) -> tuple[list[SimulatorProcess], int]:
