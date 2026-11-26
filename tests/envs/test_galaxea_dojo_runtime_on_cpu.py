@@ -272,6 +272,6 @@ def test_a_server_runs_eight_rtx_opens_at_once_and_warp_opens_uncapped():
     assert GalaxeaDojoFrankaEnv.max_concurrent_open_n({"renderer": "warp"}) is None
 
 
-def test_an_rtx_process_hosts_16_episodes_one_after_another_and_a_warp_process_one():
-    assert GalaxeaDojoFrankaEnv.episodes_per_process({"renderer": "rtx"}) == 16
+def test_an_rtx_process_hosts_8_episodes_one_after_another_and_a_warp_process_one():
+    assert GalaxeaDojoFrankaEnv.episodes_per_process({"renderer": "rtx"}) == 8
     assert GalaxeaDojoFrankaEnv.episodes_per_process({"renderer": "warp"}) == 1
