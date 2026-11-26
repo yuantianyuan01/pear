@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import itertools
 import json
 import os
@@ -10,8 +11,10 @@ import sys
 import types
 from pathlib import Path
 
+import av
 import numpy as np
 import pytest
+import torch
 
 from pear.agent_loop.dataset import EpisodeDataset
 from pear.envs.galaxea_dojo import env as galaxea_dojo_env
@@ -69,6 +72,8 @@ class Controller:
     """MotionController as GalaxeaDojoEnv calls it: each move ends with ``outcome`` and the info ``info``."""
 
     outcome, info, made_with, next_extras = "reached", None, None, {}
+    # per control step of a move, the brightness of its frames: the main camera's, the wrist camera's its inverse
+    step_levels: list[int] = []
 
     dt, MAX_WAIT_S = 1 / 15, 30.0
 
@@ -80,6 +85,11 @@ class Controller:
     def move(self, action):
         if Controller.info is not None:
             self.info = Controller.info
+        for level in Controller.step_levels:  # the control steps' observations, as MotionController hands them on
+            frames = {"rgb": level, "wrist_rgb": 255 - level}
+            self.on_step(
+                {"policy": {key: torch.full((1, 36, 64, 3), value, dtype=torch.uint8) for key, value in frames.items()}}
+            )
         if Controller.outcome == "done":  # the env's control step that ended it: its _get_dones, then the world's reset
             unwrapped = Controller.made_with[0].unwrapped
             unwrapped._get_dones()
@@ -130,6 +140,7 @@ def galaxea_dojo(monkeypatch, tmp_path):
     monkeypatch.setattr(Controller, "outcome", "reached")
     monkeypatch.setattr(Controller, "info", None)
     monkeypatch.setattr(Controller, "next_extras", {})
+    monkeypatch.setattr(Controller, "step_levels", [])
     monkeypatch.setenv("GALAXEA_DOJO_RENDERER", "warp")  # the server's renderer, as its processes get it
 
     return state
@@ -164,6 +175,32 @@ def test_an_episode_runs_on_galaxea_dojo_s_env_of_its_task(galaxea_dojo):
     assert step_result["actions"] == [FRANKA_ACTION] and step_result["rewards"] == [0.0]
     assert step_result["outcome"] == "reached" and step_result["env_end_reason"] is None
     assert step_result["state"]["arm"]["z"] == 2.0 and step_result["state"]["arm"]["roll"] == 2.04  # rounded
+
+
+def test_a_call_s_video_holds_each_of_its_control_steps_frames_with_the_cameras_side_by_side(galaxea_dojo):
+    galaxea_dojo.env.unwrapped.instructions = ["put the bottle on the shelf"]
+    env = GalaxeaDojoFrankaEnv(**FRANKA_ARGS)
+    open_result = env.open()
+    Controller.step_levels = [20, 200, 90]
+
+    result = env.step(FRANKA_ACTION)
+
+    with av.open(io.BytesIO(result["video"])) as container:
+        frames = [frame.to_ndarray(format="rgb24") for frame in container.decode(video=0)]
+        rate = container.streams.video[0].average_rate
+    assert open_result["video"] is None  # the open's frame is the frames file's turn 0
+    assert rate == 15 and len(frames) == 3 and all(frame.shape == (36, 128, 3) for frame in frames)
+    for frame, level in zip(frames, Controller.step_levels):  # H.264: within a few levels of the rendered frame
+        assert abs(frame[:, :64].mean() - level) < 4 and abs(frame[:, 64:].mean() - (255 - level)) < 4
+
+
+def test_a_call_whose_first_control_step_ended_the_episode_has_no_video(galaxea_dojo):
+    galaxea_dojo.env.unwrapped.instructions = ["put the bottle on the shelf"]
+    env = GalaxeaDojoFrankaEnv(**FRANKA_ARGS)
+    env.open()
+    Controller.outcome, Controller.info = "done", info(success=True)
+
+    assert env.step(FRANKA_ACTION)["video"] is None
 
 
 def test_the_rtx_renderer_builds_the_task_with_rtx_path_tracing_at_dlss_quality(galaxea_dojo, monkeypatch):
@@ -275,7 +312,9 @@ def test_a_staged_start_without_a_note_is_refused_before_its_scene_is_built(gala
     assert galaxea_dojo.made is None
 
 
-@pytest.mark.parametrize("pool", ["franka_all", "franka_val", "franka_val4", "franka_trainval4", "franka_noconn", "franka_val4_noconn"])
+@pytest.mark.parametrize(
+    "pool", ["franka_all", "franka_val", "franka_val4", "franka_trainval4", "franka_noconn", "franka_val4_noconn"]
+)
 def test_every_staged_start_of_a_franka_pool_has_one_sentence_after_its_instruction(pool):
     episode_file = json.loads((Path(galaxea_dojo_env.__file__).with_name("configs") / f"{pool}.json").read_text())
     notes = {}

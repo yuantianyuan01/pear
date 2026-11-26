@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import socket
@@ -15,8 +16,42 @@ from pear.utils.system_utils import host_pid
 if TYPE_CHECKING:  # an annotation only
     from pear.sim.process import SimulatorProcess
 
-# galaxea_dojo, gymnasium, torch and PIL are imported inside the methods: the verl side (the env classes' facts) and the
-# servers (Ray and numpy only) import this module too
+# galaxea_dojo, gymnasium, torch, PIL and av are imported inside the methods: the verl side (the env classes' facts)
+# and the servers (Ray and numpy only) import this module too
+
+
+class CallVideo:
+    """The video of one call: each of its control steps' frames (the cameras side by side, at their rendered size), as
+    H.264 in an MP4 at the control rate, built as the steps come (PyAV, one encoder thread)."""
+
+    OPTIONS = {"preset": "veryfast", "crf": "23"}  # ~6 ms of a core and ~4 KB a 1280x360 frame
+
+    def __init__(self, fps: int) -> None:
+        self.fps = fps
+        self.buffer = io.BytesIO()
+        self.container: Any = None  # opened at the first frame: a call whose first step ended the episode has none
+        self.stream: Any = None
+
+    def add(self, frame: Any) -> None:
+        """One control step's frame (height x width x 3, uint8)."""
+        import av
+
+        if self.container is None:
+            self.container = av.open(self.buffer, "w", format="mp4")
+            self.stream = self.container.add_stream("libx264", rate=self.fps)
+            self.stream.height, self.stream.width = frame.shape[:2]
+            self.stream.pix_fmt, self.stream.options, self.stream.thread_count = "yuv420p", self.OPTIONS, 1
+        for packet in self.stream.encode(av.VideoFrame.from_ndarray(frame, format="rgb24")):
+            self.container.mux(packet)
+
+    def finish(self) -> bytes | None:
+        """The MP4's bytes, or None for a call without a frame."""
+        if self.container is None:
+            return None
+        for packet in self.stream.encode():
+            self.container.mux(packet)
+        self.container.close()
+        return self.buffer.getvalue()
 
 
 class GalaxeaDojoEnv(StatefulEnv):
@@ -222,8 +257,21 @@ class GalaxeaDojoEnv(StatefulEnv):
         return self._result(None, None)
 
     def step(self, action: dict[str, dict[str, float]]) -> EnvResult:
-        """Carries out the model's ``action`` (the parts' quantity changes) in the episode and returns its result."""
-        outcome = self.controller.move(action)
+        """Carries out the model's ``action`` (the parts' quantity changes) in the episode and returns its result, with
+        the call's video (CallVideo: what its cameras rendered at each control step, the dashboard's episode video)."""
+        import torch
+
+        fps = round(1.0 / self.controller.dt)
+        if abs(fps * self.controller.dt - 1.0) > 1e-6:
+            raise ValueError(f"{self.task}'s control step of {self.controller.dt} s is no whole frame rate")
+        video = CallVideo(fps)
+        self.controller.on_step = lambda observation: video.add(
+            torch.cat([observation["policy"][key][0][..., :3] for key in self.camera_keys], dim=1).cpu().numpy()
+        )
+        try:
+            outcome = self.controller.move(action)
+        finally:
+            self.controller.on_step = None
         # an end that is not the model's doing: the task invalidated its world, whose scripted part failed (MakeKong's
         # opponent, in every episode of its start), which refuses the start (InvalidStart); or the simulation diverged,
         # or the episode ended with none of the task's flags set, which lose the episode, and its trajectory starts
@@ -237,7 +285,7 @@ class GalaxeaDojoEnv(StatefulEnv):
             if not any(bool(self.controller.info[flag][0]) for flag in self.END_REASON_BY_FLAG):
                 raise EpisodeLost(f"{where}: the episode ended with none of the task's flags set")
 
-        return self._result(action, outcome)
+        return self._result(action, outcome, video.finish())
 
     @staticmethod
     def _raise_unless_gone(function: Any, path: str, error: BaseException) -> None:
@@ -252,8 +300,9 @@ class GalaxeaDojoEnv(StatefulEnv):
         if self.run_dir is not None:
             shutil.rmtree(self.run_dir, ignore_errors=True)
 
-    def _result(self, action: dict[str, Any] | None, outcome: str | None) -> EnvResult:
-        """The result of the call that carried out ``action`` with ``outcome`` (both None: the initial observation)."""
+    def _result(self, action: dict[str, Any] | None, outcome: str | None, video: bytes | None = None) -> EnvResult:
+        """The result of the call that carried out ``action`` with ``outcome`` (both None: the initial observation) and
+        recorded ``video`` (CallVideo's)."""
         from PIL import Image
 
         done = outcome == "done"
@@ -278,6 +327,9 @@ class GalaxeaDojoEnv(StatefulEnv):
             "env_end_reason": env_end_reason,
             "cameras": [self.ROBOT.CAMERA_NAME_BY_KEY[key] for key in self.camera_keys],
             "time_limit": self.time_limit_s,  # seconds
+            # the call's control steps as its cameras rendered them, side by side (CallVideo's MP4; None: the open, or
+            # a call whose first step ended the episode); for the episode's frames file, never the model's prompt
+            "video": video,
         }
 
 
@@ -389,9 +441,9 @@ class GalaxeaDojoArxEnv(GalaxeaDojoEnv):
     ACTION_MODES = ("eef_pose",)
     LOG_KEYS = ("env_end_reason", "process_score")
 
-    def _result(self, action: dict[str, Any] | None, outcome: str | None) -> EnvResult:
+    def _result(self, action: dict[str, Any] | None, outcome: str | None, video: bytes | None = None) -> EnvResult:
         """The result, with the task's partial progress (``process_score``, 0 to 1) as of its last control step (None
         for the initial observation: the task scores its control steps)."""
         score = None if action is None else float(self.controller.info["process_score"][0])
 
-        return {**super()._result(action, outcome), "process_score": score}
+        return {**super()._result(action, outcome, video), "process_score": score}

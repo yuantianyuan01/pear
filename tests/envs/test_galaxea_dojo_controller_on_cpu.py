@@ -278,6 +278,17 @@ def test_an_action_ends_with_the_episode():
     assert controller.move(action(FrankaRobot, arm__x=20.0)) == "done" and len(env.actions) == 2
 
 
+def test_each_control_step_s_observation_goes_to_the_step_hook_but_the_one_that_ended_the_episode():
+    env = franka()
+    env.ending_step = 3
+    controller = MotionController(env, FrankaRobot)
+    observations = []
+    controller.on_step = observations.append
+
+    assert controller.move(action(FrankaRobot, arm__x=20.0)) == "done" and len(env.actions) == 3
+    assert len(observations) == 2  # the third step's frames are the next world's: galaxea_dojo reset it
+
+
 def test_the_velocity_action_stays_within_its_bounds_and_reaches_the_goal():
     env = franka(mode="vel_eef", convention="minus_one_open_plus_one_closed")
     controller = MotionController(env, FrankaRobot)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -181,6 +181,9 @@ class MotionController:
         self.hold_positions = {tool: position for tool, (position, _) in poses.items()}
         self.observation: dict[str, Any] | None = None  # the observation of the last control step
         self.info: dict[str, Any] | None = None  # the info of the last control step
+        # called with the observation of each control step but one that ended the episode (its frames are the next
+        # world's: galaxea_dojo reset it in that step), while set (the env records its calls' videos with it)
+        self.on_step: Callable[[dict[str, Any]], None] | None = None
 
     def move(self, action: dict[str, dict[str, float]]) -> str:
         """Carries out the model's ``action`` from the robot as it is now and returns "reached", "stopped" (an arm or a
@@ -330,8 +333,11 @@ class MotionController:
 
         action = torch.as_tensor(row, dtype=torch.float32, device=self.device).reshape(1, -1)
         self.observation, _, terminated, truncated, self.info = self.env.step(action)
+        ended = bool(terminated[0]) or bool(truncated[0])
+        if not ended and self.on_step is not None:
+            self.on_step(self.observation)
 
-        return bool(terminated[0]) or bool(truncated[0])
+        return ended
 
     @staticmethod
     def interpolate(
