@@ -272,6 +272,9 @@ class GalaxeaDojoEnv(StatefulEnv):
             outcome = self.controller.move(action)
         finally:
             self.controller.on_step = None
+            # closed here, also when the call raises: an open container the garbage collector frees writes its trailer
+            # to its buffer, which the collector may have freed first (a crash, then minutes of the crash reporter)
+            clip = video.finish()
         # an end that is not the model's doing: the task invalidated its world, whose scripted part failed (MakeKong's
         # opponent, in every episode of its start), which refuses the start (InvalidStart); or the simulation diverged,
         # or the episode ended with none of the task's flags set, which lose the episode, and its trajectory starts
@@ -285,7 +288,7 @@ class GalaxeaDojoEnv(StatefulEnv):
             if not any(bool(self.controller.info[flag][0]) for flag in self.END_REASON_BY_FLAG):
                 raise EpisodeLost(f"{where}: the episode ended with none of the task's flags set")
 
-        return self._result(action, outcome, video.finish())
+        return self._result(action, outcome, clip)
 
     @staticmethod
     def _raise_unless_gone(function: Any, path: str, error: BaseException) -> None:

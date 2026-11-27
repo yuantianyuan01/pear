@@ -194,6 +194,26 @@ def test_a_call_s_video_holds_each_of_its_control_steps_frames_with_the_cameras_
         assert abs(frame[:, :64].mean() - level) < 4 and abs(frame[:, 64:].mean() - (255 - level)) < 4
 
 
+def test_a_call_that_raises_closes_its_video_first(galaxea_dojo, monkeypatch):
+    galaxea_dojo.env.unwrapped.instructions = ["put the bottle on the shelf"]
+    env = GalaxeaDojoFrankaEnv(**FRANKA_ARGS)
+    env.open()
+    finished = []
+    finish = galaxea_dojo_env.CallVideo.finish
+    monkeypatch.setattr(
+        galaxea_dojo_env.CallVideo, "finish", lambda self: finished.append(finish(self)) or finished[-1]
+    )
+    Controller.step_levels = [20, 40]
+    Controller.outcome, Controller.info = "done", info(bad_physics=True)
+
+    with pytest.raises(EpisodeLost):
+        env.step(FRANKA_ACTION)
+
+    # closed before the raise, never left open to the garbage collector, whose free of an open PyAV container crashed
+    # the process
+    assert len(finished) == 1 and finished[0][:12].find(b"ftyp") == 4
+
+
 def test_a_call_whose_first_control_step_ended_the_episode_has_no_video(galaxea_dojo):
     galaxea_dojo.env.unwrapped.instructions = ["put the bottle on the shelf"]
     env = GalaxeaDojoFrankaEnv(**FRANKA_ARGS)
