@@ -77,11 +77,13 @@ exclude = ["pear.deploy.station.gui.page*"]  # the page's sources and what npm i
 
 [tool.setuptools.package-data]
 # the prompts, the families' tool configs and episodes, the agent loop's registry entry, RoboDojo's Isaac Python wrapper
-# and inotify shim, the rollout's and the server's kernels' CUDA sources and utils/sitecustomize/ (no package: examples/
-# put it on the path); of the robot station, the page's bundle, the video's fonts and the SO-101's description
+# and inotify shim, the rollout's and the server's kernels' CUDA sources, utils/sitecustomize/ and RoboUniverse's render
+# gate (no packages: examples/ and the family's processes put them on the path); of the robot station, the page's
+# bundle, the video's fonts and the SO-101's description
 pear = [
     "**/*.md", "**/*.yaml", "**/*.json", "**/*.sh", "**/*.c", "**/*.cu", "**/*.cuh",
-    "utils/sitecustomize/sitecustomize.py", "deploy/station/gui/static/**", "deploy/station/records/video/fonts/*",
+    "utils/sitecustomize/sitecustomize.py", "envs/robouniverse/kit_hooks/sitecustomize.py",
+    "deploy/station/gui/static/**", "deploy/station/records/video/fonts/*",
     "deploy/station/control/robots/so101/description/*",
 ]
 

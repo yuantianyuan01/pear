@@ -10,6 +10,7 @@
 #   bash scripts/start_ray_node.sh robodojo <head ip>:6379   # a RoboDojo simulator machine
 #   bash scripts/start_ray_node.sh robolab <head ip>:6379    # a RoboLab simulator machine
 #   bash scripts/start_ray_node.sh galaxea_dojo <head ip>:6379    # a galaxea_dojo simulator machine
+#   bash scripts/start_ray_node.sh robouniverse <head ip>:6379    # a RoboUniverse-10K simulator machine
 # Start it from a clean shell: a Conda base's compiler variables and library paths would reach the simulators. On a
 # shared network turn on Ray's token authentication, on every machine and for the recipe:
 #   export RAY_AUTH_MODE=token RAY_AUTH_TOKEN_PATH=<a file only you can read>
@@ -17,7 +18,7 @@ set -euo pipefail
 
 # resolved: the container of a RoboDojo machine mounts the repository at its resolved path
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
-ROLE=${1:?trainer | rollout | trainer_rollout | colocated | robodojo | robolab | galaxea_dojo}
+ROLE=${1:?trainer | rollout | trainer_rollout | colocated | robodojo | robolab | galaxea_dojo | robouniverse}
 HEAD_ADDRESS=${2:-} # none: this machine is the head
 cd "$ROOT"
 
@@ -168,6 +169,31 @@ configure_galaxea_dojo_machine() {
   offer_simulator_resources
 }
 
+# A RoboUniverse-10K simulator machine, without a container: its processes run each task's own Isaac Sim 5.1 backend
+# in the Python of the robouni environment (ROBOUNIVERSE_PYTHON), the tasks materialized from the data root
+# (ROBOUNIVERSE_ROOT: dataset/, asset_cache/, b1/notes_v3/, tools/kit_seed/) into the machine's shared memory, where Kit's
+# portable roots must be; the machine's Ray is the training's.
+configure_robouniverse_machine() {
+  local path
+  : "${HEAD_ADDRESS:?the address of the head}"
+  ROBOUNIVERSE_ROOT=$(readlink -f "${ROBOUNIVERSE_ROOT:?the RoboUniverse data root}")
+  export ROBOUNIVERSE_ROOT
+  export ROBOUNIVERSE_PYTHON=${ROBOUNIVERSE_PYTHON:?the Python of the robouni environment}
+  export ROBOUNIVERSE_LOCAL_DIR=${ROBOUNIVERSE_LOCAL_DIR:-/dev/shm/${USER:-$(id -un)}/pear/robouniverse_sim}
+  for path in "$ROBOUNIVERSE_PYTHON" "$ROBOUNIVERSE_ROOT/dataset/catalog.csv" "$ROBOUNIVERSE_ROOT/asset_cache" \
+    "$ROBOUNIVERSE_ROOT/b1/notes_v3" "$ROBOUNIVERSE_ROOT/tools/kit_seed/cache"; do
+    if [ ! -e "$path" ]; then
+      echo "$path is missing"
+      exit 1
+    fi
+  done
+  mkdir -p "$ROBOUNIVERSE_LOCAL_DIR"
+  RAY_PYTHONPATH=$RAY_PYTHONPATH:$ROOT
+  # only RoboUniverse's servers ask for it (RoboUniverseFrankaEnv.SERVER_RESOURCES)
+  RESOURCES="{\"robouniverse\": $GPU_N}"
+  offer_simulator_resources
+}
+
 # What a simulator machine offers: no CPU slots, so that the training's processes go to the training's own machines,
 # and the object store of a simulator machine.
 offer_simulator_resources() {
@@ -198,8 +224,13 @@ case "$ROLE" in
     configure_galaxea_dojo_machine
     configure_simulator_processes
     ;;
+  robouniverse)
+    configure_robouniverse_machine
+    configure_simulator_processes
+    ;;
   *)
-    echo "unknown role $ROLE (trainer | rollout | trainer_rollout | colocated | robodojo | robolab | galaxea_dojo)"
+    echo "unknown role $ROLE (trainer | rollout | trainer_rollout | colocated | robodojo | robolab | galaxea_dojo |" \
+      "robouniverse)"
     exit 1
     ;;
 esac

@@ -1,0 +1,344 @@
+{
+  "env_class": "pear.envs.robouniverse.env.RoboUniverseFrankaEnv",
+  "data_source": "category",
+  "env": [
+    {
+      "category": [
+        "cable_routing"
+      ],
+      "case": [
+        "000100_cable_routing",
+        "000157_cable_routing",
+        "000423_cable_routing",
+        "000480_cable_routing",
+        "000535_cable_routing",
+        "000768_cable_routing"
+      ]
+    },
+    {
+      "category": [
+        "door_hinge_or_open_close"
+      ],
+      "case": [
+        "000082_door_hinge_or_open_close",
+        "000462_door_hinge_or_open_close",
+        "000786_door_hinge_or_open_close",
+        "001915_door_hinge_or_open_close",
+        "002341_door_hinge_or_open_close",
+        "002491_door_hinge_or_open_close",
+        "002912_door_hinge_or_open_close",
+        "002921_door_hinge_or_open_close",
+        "003538_door_hinge_or_open_close",
+        "003668_door_hinge_or_open_close",
+        "003760_door_hinge_or_open_close",
+        "004368_door_hinge_or_open_close",
+        "004709_door_hinge_or_open_close",
+        "004815_door_hinge_or_open_close"
+      ]
+    },
+    {
+      "category": [
+        "dough_deformation"
+      ],
+      "case": [
+        "000023_dough_deformation",
+        "000330_dough_deformation",
+        "000349_dough_deformation",
+        "000537_dough_deformation",
+        "000573_dough_deformation",
+        "000609_dough_deformation",
+        "000663_dough_deformation",
+        "000838_dough_deformation"
+      ]
+    },
+    {
+      "category": [
+        "drawer_slide"
+      ],
+      "case": [
+        "000044_drawer_slide",
+        "000350_drawer_slide",
+        "000873_drawer_slide",
+        "001894_drawer_slide"
+      ]
+    },
+    {
+      "category": [
+        "fold_spread"
+      ],
+      "case": [
+        "000025_fold_spread",
+        "001299_fold_spread",
+        "001548_fold_spread",
+        "002599_fold_spread",
+        "002644_fold_spread",
+        "002653_fold_spread",
+        "002662_fold_spread"
+      ]
+    },
+    {
+      "category": [
+        "hang_unhang"
+      ],
+      "case": [
+        "000006_hang_unhang",
+        "000046_hang_unhang",
+        "000162_hang_unhang",
+        "000576_hang_unhang",
+        "000875_hang_unhang",
+        "000943_hang_unhang",
+        "001314_hang_unhang"
+      ]
+    },
+    {
+      "category": [
+        "insert_remove"
+      ],
+      "case": [
+        "000007_insert_remove"
+      ]
+    },
+    {
+      "category": [
+        "lid_cover"
+      ],
+      "case": [
+        "000163_lid_cover",
+        "000220_lid_cover",
+        "000505_lid_cover",
+        "000595_lid_cover",
+        "000859_lid_cover",
+        "001287_lid_cover",
+        "001598_lid_cover",
+        "001698_lid_cover",
+        "001819_lid_cover",
+        "001896_lid_cover",
+        "001918_lid_cover",
+        "003349_lid_cover"
+      ]
+    },
+    {
+      "category": [
+        "multi_step"
+      ],
+      "case": [
+        "000029_multi_step",
+        "000202_multi_step",
+        "000560_multi_step",
+        "000596_multi_step",
+        "000614_multi_step"
+      ]
+    },
+    {
+      "category": [
+        "other"
+      ],
+      "case": [
+        "000222_other",
+        "000412_other",
+        "000450_other",
+        "000469_other"
+      ]
+    },
+    {
+      "category": [
+        "pick_place"
+      ],
+      "case": [
+        "000615_pick_place",
+        "002395_pick_place",
+        "002515_pick_place",
+        "002871_pick_place",
+        "003190_pick_place",
+        "003564_pick_place",
+        "003588_pick_place",
+        "003600_pick_place",
+        "003701_pick_place",
+        "003955_pick_place",
+        "004096_pick_place",
+        "004387_pick_place",
+        "004484_pick_place",
+        "004546_pick_place",
+        "004582_pick_place",
+        "004672_pick_place",
+        "005092_pick_place",
+        "005120_pick_place",
+        "005269_pick_place",
+        "005332_pick_place",
+        "005411_pick_place",
+        "005423_pick_place",
+        "005961_pick_place"
+      ]
+    },
+    {
+      "category": [
+        "pour_transfer"
+      ],
+      "case": [
+        "000526_pour_transfer",
+        "000759_pour_transfer",
+        "001124_pour_transfer",
+        "001513_pour_transfer",
+        "001766_pour_transfer",
+        "002296_pour_transfer",
+        "002536_pour_transfer",
+        "002546_pour_transfer"
+      ]
+    },
+    {
+      "category": [
+        "press_switch"
+      ],
+      "case": [
+        "000092_press_switch",
+        "000206_press_switch",
+        "000244_press_switch",
+        "000491_press_switch",
+        "000794_press_switch",
+        "000845_press_switch",
+        "001217_press_switch",
+        "001332_press_switch",
+        "001388_press_switch",
+        "001430_press_switch",
+        "001624_press_switch",
+        "001734_press_switch",
+        "002427_press_switch",
+        "002710_press_switch",
+        "002773_press_switch",
+        "002782_press_switch",
+        "003043_press_switch",
+        "003191_press_switch",
+        "003199_press_switch",
+        "003231_press_switch",
+        "003239_press_switch",
+        "003295_press_switch"
+      ]
+    },
+    {
+      "category": [
+        "push_pull"
+      ],
+      "case": [
+        "000207_push_pull",
+        "000528_push_pull",
+        "000600_push_pull",
+        "000778_push_pull",
+        "000931_push_pull"
+      ]
+    },
+    {
+      "category": [
+        "push_topple"
+      ],
+      "case": [
+        "000055_push_topple",
+        "000189_push_topple",
+        "000360_push_topple",
+        "000547_push_topple",
+        "000619_push_topple",
+        "000847_push_topple",
+        "001234_push_topple",
+        "002388_push_topple",
+        "002774_push_topple",
+        "002999_push_topple",
+        "003303_push_topple",
+        "003469_push_topple"
+      ]
+    },
+    {
+      "category": [
+        "rotate_twist"
+      ],
+      "case": [
+        "000095_rotate_twist",
+        "000247_rotate_twist",
+        "000475_rotate_twist",
+        "000899_rotate_twist",
+        "001096_rotate_twist"
+      ]
+    },
+    {
+      "category": [
+        "stack_unstack"
+      ],
+      "case": [
+        "000603_stack_unstack",
+        "001792_stack_unstack",
+        "001803_stack_unstack",
+        "001990_stack_unstack",
+        "002012_stack_unstack",
+        "002892_stack_unstack",
+        "002955_stack_unstack",
+        "002964_stack_unstack",
+        "003117_stack_unstack",
+        "003161_stack_unstack",
+        "003422_stack_unstack",
+        "003464_stack_unstack",
+        "003518_stack_unstack",
+        "003590_stack_unstack",
+        "003670_stack_unstack",
+        "003690_stack_unstack",
+        "003770_stack_unstack",
+        "003822_stack_unstack"
+      ]
+    },
+    {
+      "category": [
+        "stir_mix"
+      ],
+      "case": [
+        "000038_stir_mix",
+        "000058_stir_mix",
+        "000078_stir_mix",
+        "000439_stir_mix",
+        "000458_stir_mix",
+        "000532_stir_mix",
+        "000550_stir_mix",
+        "000622_stir_mix",
+        "000694_stir_mix",
+        "000730_stir_mix",
+        "000816_stir_mix",
+        "000918_stir_mix",
+        "000969_stir_mix",
+        "001034_stir_mix"
+      ]
+    },
+    {
+      "category": [
+        "sweep"
+      ],
+      "case": [
+        "000098_sweep",
+        "000288_sweep",
+        "000953_sweep",
+        "001178_sweep"
+      ]
+    },
+    {
+      "category": [
+        "wipe_clean"
+      ],
+      "case": [
+        "000570_wipe_clean",
+        "000588_wipe_clean",
+        "000732_wipe_clean",
+        "000767_wipe_clean",
+        "000784_wipe_clean",
+        "001310_wipe_clean",
+        "002614_wipe_clean",
+        "002929_wipe_clean",
+        "003118_wipe_clean",
+        "003423_wipe_clean",
+        "003477_wipe_clean",
+        "003579_wipe_clean",
+        "003908_wipe_clean",
+        "004025_wipe_clean",
+        "004037_wipe_clean",
+        "004160_wipe_clean",
+        "004208_wipe_clean",
+        "004274_wipe_clean",
+        "004298_wipe_clean"
+      ]
+    }
+  ]
+}

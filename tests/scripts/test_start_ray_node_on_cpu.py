@@ -35,8 +35,9 @@ class NodeStart:
             path.write_text(text)
             path.chmod(0o755)
 
-    def run(self, role: str, **variables: str) -> list[str]:
-        """Starts the head of a cluster as a machine of ``role`` and returns the arguments ray got."""
+    def run(self, role: str, *arguments: str, **variables: str) -> list[str]:
+        """Starts a machine of ``role`` (the head of a cluster, or a machine of the head that ``arguments`` names) and
+        returns the arguments ray got."""
         environment = {
             "PATH": f"{self.directory / 'bin'}:{os.environ['PATH']}",
             "WORK_DIR": str(self.directory / "work"),
@@ -47,7 +48,7 @@ class NodeStart:
         }
 
         subprocess.run(
-            ["bash", str(REPO / "scripts/start_ray_node.sh"), role],
+            ["bash", str(REPO / "scripts/start_ray_node.sh"), role, *arguments],
             env=environment,
             umask=CALLER_UMASK,
             check=True,
@@ -85,3 +86,50 @@ def test_a_rollout_machine_registers_its_libero_slots_next_to_its_role(node_star
 
     # what a LIBERO family counts its servers from (server_n of its env class)
     assert json.loads(resources.removeprefix("--resources=")) == {"rollout": GPU_N, "libero": 12}
+
+
+class RoboUniverseData:
+    """What a RoboUniverse machine reads: the robouni environment's Python and the data root's catalog, asset cache,
+    policy notes and Kit seed."""
+
+    DIRECTORIES = ("asset_cache", "b1/notes_v3", "tools/kit_seed/cache")
+
+    def __init__(self, directory: Path) -> None:
+        self.root = directory / "robouniverse"
+        self.python = directory / "robouni" / "bin" / "python"
+        self.shm = directory / "shm" / "pear" / "robouniverse_sim"
+        for name in self.DIRECTORIES:
+            (self.root / name).mkdir(parents=True)
+        (self.root / "dataset").mkdir()
+        (self.root / "dataset" / "catalog.csv").touch()
+        self.python.parent.mkdir(parents=True)
+        self.python.touch()
+
+    def variables(self) -> dict[str, str]:
+        return {
+            "ROBOUNIVERSE_ROOT": str(self.root),
+            "ROBOUNIVERSE_PYTHON": str(self.python),
+            "ROBOUNIVERSE_LOCAL_DIR": str(self.shm),
+        }
+
+
+def test_a_robouniverse_machine_offers_its_gpus_to_robouniverse_s_servers_alone(node_start, tmp_path):
+    data = RoboUniverseData(tmp_path)
+
+    arguments = node_start.run("robouniverse", "192.0.2.1:6379", **data.variables())
+
+    [resources] = [argument for argument in arguments if argument.startswith("--resources=")]
+    assert json.loads(resources.removeprefix("--resources=")) == {"robouniverse": GPU_N}
+    # no CPU slot for the training's processes, a machine of the head's cluster
+    assert "--num-cpus=0" in arguments and "--address=192.0.2.1:6379" in arguments
+    assert data.shm.is_dir()  # the processes' directories: the tasks and Kit's portable roots
+
+
+def test_a_robouniverse_machine_without_its_data_does_not_start(node_start, tmp_path):
+    data = RoboUniverseData(tmp_path)
+    (data.root / "tools" / "kit_seed" / "cache").rmdir()
+
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        node_start.run("robouniverse", "192.0.2.1:6379", **data.variables())
+
+    assert f"{data.root}/tools/kit_seed/cache is missing" in failure.value.stdout

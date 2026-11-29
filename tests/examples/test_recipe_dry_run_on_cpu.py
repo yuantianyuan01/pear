@@ -43,6 +43,7 @@ FAMILY_VARIABLES = {
     "pear.envs.robolab.env.RoboLabEnv": (),
     "pear.envs.galaxea_dojo.env.GalaxeaDojoFrankaEnv": (),
     "pear.envs.galaxea_dojo.env.GalaxeaDojoArxEnv": (),
+    "pear.envs.robouniverse.env.RoboUniverseFrankaEnv": (),
 }
 # a replica's decoding slots, the agent loop's processes and the sessions kept generating. The five evaluations have
 # the same machines.
@@ -60,6 +61,8 @@ TRAINING_SIZES = {
     "run_stage3.h100": (64, 32, 128),
     "run_mix.gb300": (128, 64, 256),
     "run_mix.h100": (128, 64, 256),
+    "run_mix_robouniverse.gb300": (128, 64, 256),
+    "run_mix_robouniverse.h100": (128, 64, 256),
 }
 EVALUATION_SIZES = {"gb300": (64, 64, 256), "h100": (64, 64, 256)}
 STAGE_1 = "examples/models/qwen3_8_27b_pear/train/run_stage1.sh"
