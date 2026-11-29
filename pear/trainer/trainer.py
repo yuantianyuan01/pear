@@ -305,6 +305,9 @@ class PearTrainerMixin(SessionCapMixin):
                 path = os.path.join(folder, self.TASK_SAMPLER_FILE)
         if path is None:
             if self.config.task_sampling.warm_start is None:
+                if self.global_steps == 0:
+                    logger.info("Task sampler starting fresh from prior (step 0, no warm_start)")
+                    return
                 raise ValueError(
                     f"task_sampling.enable=true starts from the {self.TASK_SAMPLER_FILE} of the checkpoint resumed from "
                     "or from task_sampling.warm_start (python -m pear.trainer.task_sampler): no checkpoint has one and "

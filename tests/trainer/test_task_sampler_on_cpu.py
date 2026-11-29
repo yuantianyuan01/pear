@@ -434,13 +434,21 @@ def test_without_a_state_in_the_checkpoint_the_sampler_starts_from_the_warm_star
     assert resumed.task_sampler.counts[resumed.task_sampler.task_index["move"]] == pytest.approx((1.0, 1.0))
 
 
-@pytest.mark.parametrize("checkpoint_step", [5, 0], ids=["a-checkpoint-without-its-state", "no-checkpoint"])
-def test_without_a_state_in_the_checkpoint_nor_a_warm_start_the_launch_ends(monkeypatch, tmp_path, checkpoint_step):
+def test_without_a_state_in_the_checkpoint_nor_a_warm_start_a_resumed_launch_ends(monkeypatch, tmp_path):
     (tmp_path / "ckpt" / "global_step_5").mkdir(parents=True)
-    _resume_at(monkeypatch, checkpoint_step)
+    _resume_at(monkeypatch, 5)
 
     with pytest.raises(ValueError, match="no checkpoint has one and warm_start is unset"):
         _trainer(tmp_path, _sampler())._load_checkpoint()
+
+
+def test_a_fresh_launch_without_a_warm_start_starts_from_the_prior(monkeypatch, tmp_path):
+    _resume_at(monkeypatch, 0)
+    trainer = _trainer(tmp_path, _sampler())
+
+    trainer._load_checkpoint()
+
+    assert not trainer.task_sampler.counts.any()
 
 
 def test_a_warm_start_that_is_not_there_ends_the_launch(monkeypatch, tmp_path):
