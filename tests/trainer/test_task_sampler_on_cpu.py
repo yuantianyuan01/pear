@@ -677,3 +677,35 @@ def test_warm_window_state_roundtrips_through_checkpoint_and_refuses_bad_config(
         _sampler(pool, adapted_families=[ARM, TABLE], warm_windows=[{"env_class": "NoSuchEnv", "size": 4, "uses": 4}])
     with pytest.raises(ValueError, match="size="):
         _sampler(pool, adapted_families=[ARM, TABLE], warm_windows=[{"env_class": ARM, "size": 0, "uses": 4}])
+
+
+def test_warm_window_deferred_commit_never_burns_or_rotates_skipped_draws():
+    pool = {"arm_a": (ARM, "CatA", 50), "table_a": (TABLE, "SuiteA", 20)}
+    sampler = _sampler(
+        pool,
+        adapted_families=[ARM, TABLE],
+        pool_families=True,
+        warm_windows=[{"env_class": ARM, "size": 3, "uses": 2, "max_consec_fails": 0, "retire_on_all_pass": False}],
+    )
+    fid = sampler.families.index(ARM)
+    # Draw 50 times with auto_commit=False (simulating session-cap skips): cursor, uses_left, rotations must not move!
+    skipped_arm_rows = []
+    for _ in range(100):
+        [r] = sampler.draw(1, auto_commit=False)
+        if sampler.row_family_ids[r] == fid:
+            skipped_arm_rows.append(r)
+    assert len(skipped_arm_rows) > 10
+    assert len(set(skipped_arm_rows)) == 1  # pinned at cursor 0 while uncommited
+    assert sampler._warm_windows[fid]["rotations"] == 0
+    assert [s["uses_left"] for s in sampler._warm_windows[fid]["slots"]] == [2, 2, 2]
+
+    # Now commit 6 actual draws (3 slots x 2 uses) -> exact 3 rotations after 6 commits
+    committed = []
+    while len(committed) < 6:
+        [r] = sampler.draw(1, auto_commit=False)
+        if sampler.row_family_ids[r] == fid:
+            sampler.commit_window_row(r)
+            committed.append(r)
+    assert committed[:3] == committed[3:6]
+    assert len(set(committed[:3])) == 3
+    assert sampler._warm_windows[fid]["rotations"] == 3

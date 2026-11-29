@@ -146,6 +146,7 @@ class PearTrainerMixin(SessionCapMixin):
     TASK_SAMPLER_FILE = "task_sampler.json"  # the task sampler's state, in a checkpoint's step folder
     # with task_sampling.enable, built with the dataset (_init_dataloader); without, the dataloader draws the rows
     task_sampler: TaskSampler | None = None
+    _defer_window_commit: bool = False
 
     def __init__(self, config: DictConfig) -> None:
         # trainer.v1.trainer_mode names the verl trainer whose config a run reads: the one this trainer extends
@@ -242,7 +243,7 @@ class PearTrainerMixin(SessionCapMixin):
             return super()._next_dataloader_batch()
 
         # rows the task sampler draws, in place of the dataloader's pass over them
-        rows = self.task_sampler.draw(self.config.data.gen_batch_size)
+        rows = self.task_sampler.draw(self.config.data.gen_batch_size, auto_commit=not self._defer_window_commit)
         return collate_fn([self.train_dataset[row] for row in rows])
 
     def _prompt_tags(self, batch: TensorDict) -> list[dict]:
@@ -459,15 +460,23 @@ class PearTrainerMixin(SessionCapMixin):
 
         # fresh prompts one at a time (an async dataloader fetches single prompts): one whose tool has no room is
         # skipped, to come again in a later pass of the dataloader; at most num_prompts are skipped, the next refill
-        # goes on
+        # goes on. Warm-window draws only commit when accepted so skipped rows never burn or rotate active warm slots.
         rows, skipped_n = [], 0
-        while free_session_n >= rollout_n and skipped_n < num_prompts:
-            row = self._fetch_one_gen_batch()
-            if self._take_tool_room(free_sessions_by_tool, self._tool_selections(row)[0], rollout_n):
-                rows.append(row)
-                free_session_n -= rollout_n
-            else:
-                skipped_n += 1
+        self._defer_window_commit = True
+        try:
+            while free_session_n >= rollout_n and skipped_n < num_prompts:
+                row = self._fetch_one_gen_batch()
+                if self._take_tool_room(free_sessions_by_tool, self._tool_selections(row)[0], rollout_n):
+                    if self.task_sampler is not None:
+                        extra_info = tu.get(row, "extra_info")
+                        row_index = extra_info[0]["index"] if isinstance(extra_info, list) else extra_info["index"]
+                        self.task_sampler.commit_window_row(int(row_index))
+                    rows.append(row)
+                    free_session_n -= rollout_n
+                else:
+                    skipped_n += 1
+        finally:
+            self._defer_window_commit = False
 
         if not rows:
             return len(reissue_groups)

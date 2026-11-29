@@ -264,9 +264,27 @@ class TaskSampler:
 
         return self._row_probabilities
 
-    def draw(self, row_n: int) -> list[int]:
+    def commit_window_row(self, row_index: int) -> None:
+        """Commits one actually-dispatched draw of ``row_index`` for its family's warm window: advances the round-robin
+        cursor, decrements ``uses_left``, and rotates the slot to a fresh row once its uses are spent."""
+        family_id = int(self.row_family_ids[row_index])
+        if family_id not in self._warm_windows:
+            return
+        window = self._warm_windows[family_id]
+        slots = window["slots"]
+        for slot_idx, slot in enumerate(slots):
+            if slot["row"] == row_index:
+                window["cursor"] = (slot_idx + 1) % len(slots)
+                slot["uses_left"] -= 1
+                if slot["uses_left"] <= 0:
+                    self._replace_window_slot(family_id, slot_idx)
+                return
+
+    def draw(self, row_n: int, *, auto_commit: bool = True) -> list[int]:
         """The indices of ``row_n`` rows drawn with replacement by their probabilities (or round-robin from the family's
-        rotating warm window for families configured in ``warm_windows``)."""
+        rotating warm window for families configured in ``warm_windows``). When ``auto_commit`` is False, warm-window
+        draws do not advance the cursor or decrement ``uses_left`` until ``commit_window_row`` is called (so rows
+        skipped by a tool's session cap never burn or rotate the warm window)."""
         probs = self.row_probabilities()
         if not self._warm_windows:
             return [int(row) for row in self.rng.choice(len(self.row_family_ids), size=row_n, p=probs)]
@@ -286,12 +304,10 @@ class TaskSampler:
             window = self._warm_windows[fid]
             slots = window["slots"]
             slot_idx = window["cursor"] % len(slots)
-            window["cursor"] = (slot_idx + 1) % len(slots)
-            slot = slots[slot_idx]
-            rows.append(slot["row"])
-            slot["uses_left"] -= 1
-            if slot["uses_left"] <= 0:
-                self._replace_window_slot(fid, slot_idx)
+            row = slots[slot_idx]["row"]
+            rows.append(row)
+            if auto_commit:
+                self.commit_window_row(row)
         return rows
 
     def metrics(self) -> dict[str, float]:

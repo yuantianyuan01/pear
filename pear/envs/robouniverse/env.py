@@ -289,7 +289,10 @@ class RoboUniverseFrankaEnv(StatefulEnv):
         record = json.loads(base_pose_file.read_text())  # written by the gate at the reset's frames
         if "error" in record:
             raise RuntimeError(f"{self.case}: the render gate could not read the base's pose:\n{record['error']}")
-        [base] = record["prims"]
+        if not record["prims"]:
+            raise RuntimeError(f"{self.case}: the render gate found no panda_link0 prim in the stage")
+        # a few tasks place duplicate panda_link0 prims in their USD stage; pick the shallowest path deterministically
+        base = min(record["prims"], key=lambda prim: (prim["path"].count("/"), prim["path"]))
         self.instruction = f"{task_instruction}\n\n{self.NOTE_HEADING}\n{self.robot_note(note, base['matrix'])}"
         self.controller = MotionController(self.backend, self.spec, observation, self.max_steps, gate)
         self.time_limit_s = self.max_steps * self.controller.dt
