@@ -49,13 +49,15 @@ class PearReplayBuffer(ReplayBufferAsync):
         self.max_inflight_sessions_by_tool = dict(max_inflight_sessions_by_tool or {})
         self.raise_run_fault = raise_run_fault  # raises the fault of the rollout that ends the run, once there is one
         # TaskSampler.record_group, which a trainer with task sampling wires once it built its sampler; None without
-        self.record_group: Callable[[str, list[float]], None] | None = None
+        self.record_group: Callable[..., None] | None = None
         super().__init__(**replay_buffer_kwargs)
 
         # partition_id => {prompt_key: the tools its row selects}, which the session cap per tool counts it under
         self.prompt_tool_selections: dict[str, dict[str, list[str] | None]] = defaultdict(dict)
         # partition_id => {prompt_key: the task of its row}, under task sampling
         self.prompt_tasks: dict[str, dict[str, str]] = defaultdict(dict)
+        # partition_id => {prompt_key: the dataset row index}, under task sampling
+        self.prompt_rows: dict[str, dict[str, int]] = defaultdict(dict)
         # pass rates of the groups judged since the last sample(), each with the tools its row selects
         self._group_pass_rates: dict[str, list[tuple[float, list[str] | None]]] = defaultdict(list)
         self._ready_group_n: int | None = None  # the groups ready when sample() last selected a batch
@@ -132,6 +134,7 @@ class PearReplayBuffer(ReplayBufferAsync):
         self.raise_run_fault()
         self.prompt_tool_selections.clear()
         self.prompt_tasks.clear()
+        self.prompt_rows.clear()
         super()._sync_metadata_from_transfer_queue()
 
     def _track_prompt(self, partition_id: str, key: str, tag: dict) -> None:
@@ -139,6 +142,8 @@ class PearReplayBuffer(ReplayBufferAsync):
         # a group dispatched without task sampling (restored from such a launch's checkpoint) has none: none to credit
         if "task" in tag:
             self.prompt_tasks[partition_id][key] = tag["task"]
+        if "row_index" in tag:
+            self.prompt_rows[partition_id][key] = int(tag["row_index"])
         # not generating, so outside the in-flight count: the refill sends it under the cap
         if tag["status"] != self.QUEUED_STATUS:
             super()._track_prompt(partition_id, key, tag)
@@ -152,7 +157,11 @@ class PearReplayBuffer(ReplayBufferAsync):
         self._group_pass_rates[partition_id].append((float(np.mean(values)), tool_selection))
         # the training's groups alone are judged: a validation's never reach the task sampler
         if self.record_group is not None and uid in self.prompt_tasks[partition_id]:
-            self.record_group(self.prompt_tasks[partition_id][uid], values)
+            row_index = self.prompt_rows[partition_id].get(uid)
+            if row_index is None:
+                self.record_group(self.prompt_tasks[partition_id][uid], values)
+            else:
+                self.record_group(self.prompt_tasks[partition_id][uid], values, row_index=row_index)
 
     def _refill_evicted(self, evicted_uids: set[str]) -> None:
         # with a session cap, finished and evicted groups alike free room that _refill_free_room refills up to the cap

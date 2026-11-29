@@ -35,6 +35,7 @@ class TaskSampler:
         seed: int,
         pool_families: bool = False,
         task_weight_power: float = 0.0,
+        warm_windows: list[dict] | None = None,
     ) -> None:
         if not 0.0 < decay <= 1.0:
             raise ValueError(f"task_sampling.decay={decay}: in (0, 1], 1 never forgets")
@@ -98,8 +99,78 @@ class TaskSampler:
         self.counts = np.zeros((len(self.tasks), 2))  # a task's discounted successes and failures
         self._row_probabilities: np.ndarray | None = None  # those of the counts, until they change
 
-    def record_group(self, task: str, values: list[float]) -> None:
-        """Counts the successes and failures of a judged group of ``task``: the DAPO metric of its sessions, 0 or 1."""
+        # rows grouped by task index and by family index (for rotating warm working-set windows)
+        self._rows_by_task: list[np.ndarray] = [
+            np.flatnonzero(self.row_task_ids == task_id) for task_id in range(len(self.tasks))
+        ]
+        self._rows_by_family: list[np.ndarray] = [
+            np.flatnonzero(self.row_family_ids == family_id) for family_id in range(len(self.families))
+        ]
+        self._warm_window_configs: dict[int, dict] = {}
+        self._warm_windows: dict[int, dict] = {}
+        for spec in warm_windows or ():
+            env_class = spec["env_class"]
+            if env_class not in family_index:
+                raise ValueError(f"task_sampling.warm_windows: unknown env_class {env_class!r} (have {self.families})")
+            family_id = family_index[env_class]
+            if family_id in self._warm_window_configs:
+                raise ValueError(f"task_sampling.warm_windows: duplicate env_class {env_class!r}")
+            size = int(spec["size"])
+            uses = int(spec["uses"])
+            max_consec_fails = int(spec["max_consec_fails"]) if "max_consec_fails" in spec else 0
+            retire_on_all_pass = bool(spec["retire_on_all_pass"]) if "retire_on_all_pass" in spec else True
+            if size < 1 or uses < 1 or max_consec_fails < 0:
+                raise ValueError(
+                    f"task_sampling.warm_windows[{env_class}]: size={size} (>=1), uses={uses} (>=1), "
+                    f"max_consec_fails={max_consec_fails} (>=0)"
+                )
+            self._warm_window_configs[family_id] = {
+                "size": min(size, len(self._rows_by_family[family_id])),
+                "uses": uses,
+                "max_consec_fails": max_consec_fails,
+                "retire_on_all_pass": retire_on_all_pass,
+            }
+            self._warm_windows[family_id] = {"slots": [], "cursor": 0, "rotations": 0}
+
+    def _sample_fresh_row(self, family_id: int, exclude_rows: set[int]) -> int:
+        """Draws one fresh row of ``family_id`` from its current adaptive task distribution, avoiding ``exclude_rows``
+        when possible."""
+        probs = self.row_probabilities()
+        family_rows = self._rows_by_family[family_id]
+        if family_id in self.adapted_family_ids:
+            tasks = np.flatnonzero(self.task_family_ids == family_id)
+            shares = self.task_shares()[tasks]
+            task_id = int(self.rng.choice(tasks, p=shares / shares.sum()))
+            candidates = self._rows_by_task[task_id]
+            available = [int(r) for r in candidates if int(r) not in exclude_rows]
+            pool = available if available else [int(r) for r in candidates]
+            return int(pool[int(self.rng.integers(len(pool)))])
+        family_probs = probs[family_rows]
+        return int(self.rng.choice(family_rows, p=family_probs / family_probs.sum()))
+
+    def _fill_warm_window(self, family_id: int) -> None:
+        cfg = self._warm_window_configs[family_id]
+        window = self._warm_windows[family_id]
+        slots = window["slots"]
+        active = {slot["row"] for slot in slots}
+        while len(slots) < cfg["size"]:
+            row = self._sample_fresh_row(family_id, active)
+            active.add(row)
+            slots.append({"row": row, "uses_left": cfg["uses"], "consec_fails": 0})
+
+    def _replace_window_slot(self, family_id: int, slot_idx: int) -> None:
+        cfg = self._warm_window_configs[family_id]
+        window = self._warm_windows[family_id]
+        slots = window["slots"]
+        active = {slot["row"] for slot in slots}
+        row = self._sample_fresh_row(family_id, active)
+        slots[slot_idx] = {"row": row, "uses_left": cfg["uses"], "consec_fails": 0}
+        window["rotations"] += 1
+
+    def record_group(self, task: str, values: list[float], row_index: int | None = None) -> None:
+        """Counts the successes and failures of a judged group of ``task``: the DAPO metric of its sessions, 0 or 1.
+        When ``row_index`` belongs to a warm-windowed family, also handles early retirement on all-pass or repeated
+        all-fail groups."""
         # a task of a family drawn uniformly, or one of the pool of the checkpoint a group was restored from that these
         # rows do not have: nothing to weigh
         if task not in self.task_index:
@@ -111,6 +182,26 @@ class TaskSampler:
         successes = outcomes.sum()
         self.counts[self.task_index[task]] += (successes, self.group_size - successes)
         self._row_probabilities = None
+
+        if row_index is None or not (0 <= row_index < len(self.row_family_ids)):
+            return
+        family_id = int(self.row_family_ids[row_index])
+        if family_id not in self._warm_windows:
+            return
+        cfg = self._warm_window_configs[family_id]
+        slots = self._warm_windows[family_id]["slots"]
+        for slot_idx, slot in enumerate(slots):
+            if slot["row"] != row_index:
+                continue
+            if cfg["retire_on_all_pass"] and successes == self.group_size:
+                self._replace_window_slot(family_id, slot_idx)
+            elif successes == 0.0:
+                slot["consec_fails"] += 1
+                if cfg["max_consec_fails"] > 0 and slot["consec_fails"] >= cfg["max_consec_fails"]:
+                    self._replace_window_slot(family_id, slot_idx)
+            else:
+                slot["consec_fails"] = 0
+            break
 
     def decay(self) -> None:
         """Ages the counted outcomes by a step of the policy."""
@@ -174,8 +265,34 @@ class TaskSampler:
         return self._row_probabilities
 
     def draw(self, row_n: int) -> list[int]:
-        """The indices of ``row_n`` rows drawn with replacement by their probabilities."""
-        return [int(row) for row in self.rng.choice(len(self.row_family_ids), size=row_n, p=self.row_probabilities())]
+        """The indices of ``row_n`` rows drawn with replacement by their probabilities (or round-robin from the family's
+        rotating warm window for families configured in ``warm_windows``)."""
+        probs = self.row_probabilities()
+        if not self._warm_windows:
+            return [int(row) for row in self.rng.choice(len(self.row_family_ids), size=row_n, p=probs)]
+
+        family_probs = np.bincount(self.row_family_ids, weights=probs, minlength=len(self.families))
+        family_probs = family_probs / family_probs.sum()
+        drawn_families = self.rng.choice(len(self.families), size=row_n, p=family_probs)
+        rows: list[int] = []
+        for family_id in drawn_families:
+            fid = int(family_id)
+            if fid not in self._warm_windows:
+                family_rows = self._rows_by_family[fid]
+                fprobs = probs[family_rows]
+                rows.append(int(self.rng.choice(family_rows, p=fprobs / fprobs.sum())))
+                continue
+            self._fill_warm_window(fid)
+            window = self._warm_windows[fid]
+            slots = window["slots"]
+            slot_idx = window["cursor"] % len(slots)
+            window["cursor"] = (slot_idx + 1) % len(slots)
+            slot = slots[slot_idx]
+            rows.append(slot["row"])
+            slot["uses_left"] -= 1
+            if slot["uses_left"] <= 0:
+                self._replace_window_slot(fid, slot_idx)
+        return rows
 
     def metrics(self) -> dict[str, float]:
         """Of each adapted family (by its env class's name), under its tasks' shares and under the uniform draw of its
@@ -197,6 +314,10 @@ class TaskSampler:
             metrics[f"{prefix}/episodes"] = float(self.counts[tasks].sum())
             if self.pool_families:
                 metrics[f"{prefix}/family_share"] = family_share
+            if family_id in self._warm_windows:
+                window = self._warm_windows[family_id]
+                metrics[f"{prefix}/window_size"] = float(len(window["slots"]))
+                metrics[f"{prefix}/window_rotations"] = float(window["rotations"])
 
         return metrics
 
@@ -214,8 +335,17 @@ class TaskSampler:
             }
             for index, task in enumerate(self.tasks)
         }
-
-        return {"tasks": tasks, "rng": self.rng.bit_generator.state}
+        state = {"tasks": tasks, "rng": self.rng.bit_generator.state}
+        if self._warm_windows:
+            state["warm_windows"] = {
+                self.families[fid]: {
+                    "slots": [dict(slot) for slot in window["slots"]],
+                    "cursor": int(window["cursor"]),
+                    "rotations": int(window["rotations"]),
+                }
+                for fid, window in self._warm_windows.items()
+            }
+        return state
 
     def load_state_dict(self, state: dict) -> list[str]:
         """Restores the counts and the generator's state; returns the tasks of the state these rows do not have, whose
@@ -229,6 +359,28 @@ class TaskSampler:
                 dropped.append(task)
         self.rng.bit_generator.state = state["rng"]
         self._row_probabilities = None
+
+        saved_windows = state.get("warm_windows", {})
+        for fid, window in self._warm_windows.items():
+            saved = saved_windows.get(self.families[fid])
+            if not saved:
+                window["slots"], window["cursor"], window["rotations"] = [], 0, 0
+                continue
+            cfg = self._warm_window_configs[fid]
+            valid_slots = [
+                {
+                    "row": int(slot["row"]),
+                    "uses_left": int(slot["uses_left"]),
+                    "consec_fails": int(slot["consec_fails"]),
+                }
+                for slot in saved["slots"]
+                if 0 <= int(slot["row"]) < len(self.row_family_ids)
+                and int(self.row_family_ids[int(slot["row"])]) == fid
+                and int(slot["uses_left"]) > 0
+            ][: cfg["size"]]
+            window["slots"] = valid_slots
+            window["cursor"] = int(saved["cursor"]) % len(valid_slots) if valid_slots else 0
+            window["rotations"] = int(saved["rotations"])
 
         return dropped
 

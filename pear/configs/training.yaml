@@ -72,6 +72,11 @@ task_sampling:
   pool_families: false
   # exponent alpha on each task's row count for its base prior weight (0.0: equal per task, 0.5: sqrt of task rows)
   task_weight_power: 0.0
+  # per-family rotating warm working-set windows: list of {env_class, size, uses, max_consec_fails, retire_on_all_pass}.
+  # Keeps ``size`` active rows drawn from that family's adaptive task distribution and round-robins across them for
+  # ``uses`` groups each (retiring early on all-pass or max_consec_fails consecutive all-fail groups) so parallel groups
+  # reuse warm simulator processes at ~(uses - 1) / uses hit rate independent of total dataset size.
+  warm_windows: []
   # the state a launch starts from when the checkpoint it resumes from has none (python -m pear.trainer.task_sampler
   # writes one from a run's EPISODE_END lines); a checkpoint's own state goes before it
   warm_start: null

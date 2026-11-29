@@ -522,6 +522,7 @@ def test_the_task_sampler_s_rows_are_the_episode_files_with_their_tasks(monkeypa
                 "seed": 0,
                 "pool_families": False,
                 "task_weight_power": 0.0,
+                "warm_windows": [],
             },
         }
     )
@@ -590,3 +591,81 @@ def test_pool_families_refuses_unadapted_families_and_bad_task_weight_power():
         _sampler(task_weight_power=-0.1)
     with pytest.raises(ValueError, match="task_weight_power"):
         _sampler(task_weight_power=1.2)
+
+
+def test_warm_window_round_robins_active_rows_for_k_uses_giving_exact_reuse_ratio():
+    # Large ArmEnv pool (200 rows) + TableEnv pool (40 rows): warm window of W=5, K=4 on ArmEnv only
+    pool = {
+        "arm_a": (ARM, "CatA", 100),
+        "arm_b": (ARM, "CatB", 100),
+        "table_a": (TABLE, "SuiteA", 40),
+    }
+    sampler = _sampler(
+        pool,
+        adapted_families=[ARM, TABLE],
+        pool_families=True,
+        task_weight_power=0.5,
+        warm_windows=[{"env_class": ARM, "size": 5, "uses": 4, "max_consec_fails": 0, "retire_on_all_pass": False}],
+    )
+    draws = sampler.draw(400)
+    arm_rows = [r for r in draws if sampler.families[sampler.row_family_ids[r]] == ARM]
+    # First 5 arm draws must be 5 distinct rows (round-robin fill of W=5)
+    assert len(set(arm_rows[:5])) == 5
+    # Next 15 arm draws (rounds 2, 3, 4 of W=5) must reuse the exact same 5 rows (100% warm hit!)
+    assert set(arm_rows[5:20]) == set(arm_rows[:5])
+    # Exact reuse ratio over 4*5 = 20 draws: 5 unique cold opens, 15 warm hits = 75% = (K-1)/K
+    assert arm_rows[:5] == arm_rows[5:10] == arm_rows[10:15] == arm_rows[15:20]
+    # Round 5 (after K=4 uses) rotates all 5 slots to fresh rows
+    assert not (set(arm_rows[20:25]) & set(arm_rows[:5]))
+    metrics = sampler.metrics()
+    assert metrics["task_sampling/ArmEnv/window_size"] == 5.0
+    assert metrics["task_sampling/ArmEnv/window_rotations"] >= 5.0
+
+
+def test_warm_window_retires_early_on_all_pass_and_consecutive_all_fail():
+    pool = {"arm_a": (ARM, "CatA", 50), "table_a": (TABLE, "SuiteA", 10)}
+    sampler = _sampler(
+        pool,
+        adapted_families=[ARM, TABLE],
+        pool_families=True,
+        warm_windows=[{"env_class": ARM, "size": 2, "uses": 8, "max_consec_fails": 2, "retire_on_all_pass": True}],
+    )
+    # Trigger window fill
+    arm_draws = []
+    while len(arm_draws) < 2:
+        [r] = sampler.draw(1)
+        if sampler.families[sampler.row_family_ids[r]] == ARM:
+            arm_draws.append(r)
+    row0, row1 = arm_draws[0], arm_draws[1]
+    assert row0 != row1
+
+    # 1) All-pass retires row0 immediately
+    sampler.record_group("arm_a", _group(N), row_index=row0)
+    active_after_pass = {s["row"] for s in sampler._warm_windows[sampler.families.index(ARM)]["slots"]}
+    assert row0 not in active_after_pass and row1 in active_after_pass
+
+    # 2) One all-fail keeps row1; mixed resets consec_fails; two consecutive all-fails retire row1
+    sampler.record_group("arm_a", _group(0), row_index=row1)
+    assert row1 in {s["row"] for s in sampler._warm_windows[sampler.families.index(ARM)]["slots"]}
+    sampler.record_group("arm_a", _group(3), row_index=row1)  # mixed resets streak
+    sampler.record_group("arm_a", _group(0), row_index=row1)
+    assert row1 in {s["row"] for s in sampler._warm_windows[sampler.families.index(ARM)]["slots"]}
+    sampler.record_group("arm_a", _group(0), row_index=row1)  # 2nd consecutive all-fail -> retire!
+    assert row1 not in {s["row"] for s in sampler._warm_windows[sampler.families.index(ARM)]["slots"]}
+
+
+def test_warm_window_state_roundtrips_through_checkpoint_and_refuses_bad_config():
+    pool = {"arm_a": (ARM, "CatA", 50), "table_a": (TABLE, "SuiteA", 20)}
+    ww = [{"env_class": ARM, "size": 4, "uses": 6, "max_consec_fails": 2, "retire_on_all_pass": True}]
+    saved = _sampler(pool, adapted_families=[ARM, TABLE], pool_families=True, warm_windows=ww)
+    saved.draw(15)
+    state = json.loads(json.dumps(saved.state_dict()))
+
+    restored = _sampler(pool, adapted_families=[ARM, TABLE], pool_families=True, warm_windows=ww, seed=99)
+    assert restored.load_state_dict(state) == []
+    assert restored.draw(30) == saved.draw(30)
+
+    with pytest.raises(ValueError, match="unknown env_class"):
+        _sampler(pool, adapted_families=[ARM, TABLE], warm_windows=[{"env_class": "NoSuchEnv", "size": 4, "uses": 4}])
+    with pytest.raises(ValueError, match="size="):
+        _sampler(pool, adapted_families=[ARM, TABLE], warm_windows=[{"env_class": ARM, "size": 0, "uses": 4}])

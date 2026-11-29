@@ -124,6 +124,7 @@ TRAINING_OVERRIDES = [
     "+task_sampling.seed=0",
     "+task_sampling.pool_families=False",
     "+task_sampling.task_weight_power=0.0",
+    "+task_sampling.warm_windows=[]",
     "+task_sampling.warm_start=null",
     "+actor_rollout_ref.actor.policy_loss.rollout_correction.bypass_mode=True",
     "+actor_rollout_ref.actor.policy_loss.rollout_correction.loss_type=reinforce",

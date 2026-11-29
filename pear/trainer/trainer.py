@@ -226,6 +226,7 @@ class PearTrainerMixin(SessionCapMixin):
             seed=int(task_sampling.seed),
             pool_families=bool(task_sampling.pool_families),
             task_weight_power=float(task_sampling.task_weight_power),
+            warm_windows=[dict(spec) for spec in task_sampling.warm_windows],
         )
         # the replay buffer, built before the dataset, hands the sampler the outcome of each group it judges
         self.replay_buffer.record_group = self.task_sampler.record_group
@@ -255,6 +256,7 @@ class PearTrainerMixin(SessionCapMixin):
             extra_infos = [extra_infos] * len(batch)
         for tag, extra_info in zip(tags, extra_infos, strict=True):
             tag["task"] = self.task_sampler.row_tasks[extra_info["index"]]
+            tag["row_index"] = int(extra_info["index"])
 
         return tags
 
