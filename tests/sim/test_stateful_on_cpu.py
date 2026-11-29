@@ -77,6 +77,14 @@ class MarkedEnv(StatefulEnv):
         return json.loads(Path(os.environ["MARKS"]).with_name("settings.json").read_text())["episodes_per_process"]
 
     @classmethod
+    def process_affinity_key(cls, env_args):
+        return env_args.get("affinity")
+
+    @classmethod
+    def max_processes_per_key(cls, config):
+        return json.loads(Path(os.environ["MARKS"]).with_name("settings.json").read_text()).get("max_processes_per_key")
+
+    @classmethod
     def setup_env(cls, context):
         marks = Path(os.environ["MARKS"])
         settings = json.loads(marks.with_name("settings.json").read_text())
@@ -109,6 +117,9 @@ class MarkedEnv(StatefulEnv):
 
     def close(self):
         self.mark("close")
+
+    def close_episode(self):
+        self.mark("close_episode")
 
     @staticmethod
     def act(request):
@@ -166,6 +177,7 @@ class Servers(StartedPool):
         step_timeout_s: float | None = None,
         max_concurrent_open_n: int | None = None,
         episodes_per_process: int = 1,
+        max_processes_per_key: int | None = None,
     ) -> list:
         """Starts the pool of ``server_n`` servers of MarkedEnv as the driver does, each with ``process_n`` processes,
         at most ``max_concurrent_start_n`` (default all) of them starting at once, each taking ``start_s``, after a
@@ -181,6 +193,7 @@ class Servers(StartedPool):
             "step_timeout_s": step_timeout_s,
             "max_concurrent_open_n": max_concurrent_open_n,
             "episodes_per_process": episodes_per_process,
+            "max_processes_per_key": max_processes_per_key,
         }
         self.marks_file.with_name("settings.json").write_text(json.dumps(settings))
         config = {"server_n": server_n, "log_dir": str(self.log_dir)}
@@ -561,3 +574,37 @@ def test_a_failed_warm_up_fails_the_run_s_start_and_the_server_for_good(servers)
         servers.start(warm={"fail": True})
 
     assert [mark[:2] for mark in servers.marks()].count(["start", "w"]) == 1
+
+
+def test_affinity_pool_caps_concurrent_processes_per_key_reuses_warm_processes_and_evicts_lru(servers):
+    servers.start(server_n=2, process_n=2, episodes_per_process=4, max_processes_per_key=2)
+
+    async def run_group():
+        # 6 concurrent episodes of key "case_a" capped at 2 processes -> runs in waves across only 2 PIDs!
+        async def one(uid: str):
+            r = await servers.client.open(uid, {"affinity": "case_a", "task": uid})
+            await asyncio.sleep(0.05)
+            await servers.client.close(uid)
+            return r["pid"]
+
+        return await asyncio.gather(*(one(f"a{i}") for i in range(6)))
+
+    pids_a = asyncio.run(run_group())
+    assert len(set(pids_a)) == 2  # all 6 episodes reused just 2 warm PIDs (4 warm resets!)
+
+    # Now open 4 concurrent episodes of NEW keys "case_b" and "case_c" (2 each) across the 4 total slots:
+    # the 2 warm idle processes of "case_a" must be LRU-evicted and restarted cleanly without deadlock!
+    async def run_evict():
+        opens = await asyncio.gather(
+            servers.client.open("b0", {"affinity": "case_b"}),
+            servers.client.open("b1", {"affinity": "case_b"}),
+            servers.client.open("c0", {"affinity": "case_c"}),
+            servers.client.open("c1", {"affinity": "case_c"}),
+        )
+        pids = [r["pid"] for r in opens]
+        await asyncio.gather(*(servers.client.close(u) for u in ("b0", "b1", "c0", "c1")))
+        return pids
+
+    pids_bc = asyncio.run(run_evict())
+    assert len(set(pids_bc)) == 4
+    assert not (set(pids_bc) & set(pids_a))  # evicted warm "case_a" processes restarted with fresh PIDs

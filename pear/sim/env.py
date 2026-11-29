@@ -112,6 +112,17 @@ class BaseEnv(ABC):
         return 1
 
     @classmethod
+    def process_affinity_key(cls, env_args: dict[str, Any]) -> str | None:
+        """Optional affinity key of an episode's ``env_args``: when set, the pool keeps idle processes warm under
+        their key and routes later episodes of the same key back to them (None: no affinity)."""
+        return None
+
+    @classmethod
+    def max_processes_per_key(cls, config: dict[str, Any]) -> int | None:
+        """Maximum concurrent episodes of the same affinity key across the pool (None: no per-key cap)."""
+        return None
+
+    @classmethod
     @abstractmethod
     def setup_env(cls, context: ServerContext) -> tuple[list[SimulatorProcess], int]:
         """Sets up the env for the server of ``context`` from the machine's variables: its simulator processes (each
@@ -213,12 +224,18 @@ class StatefulEnv(BaseEnv):
     def close(self) -> None:
         """Releases the episode's scene, if it was built."""
 
+    def close_episode(self) -> None:
+        """Ends the current episode while keeping the env instance warm for another episode of the same affinity key;
+        by default closes the env outright."""
+        self.close()
+
     @classmethod
     def run(cls, conn: Connection) -> None:
         # the episodes of the process, one at a time: the env its open builds, until a close request closes it (the
         # server reuses the process) or the server closes the pipe; a warm-up request builds the episode, and its reply
         # holds nothing of it
         env = None
+        env_key: str | None = None
         failed = False  # a request raised in the process: its state may be broken, so it ends at its episode's close
         conn.send("ready")  # past its start: its server may start the next process
 
@@ -232,15 +249,26 @@ class StatefulEnv(BaseEnv):
                 if request["op"] == cls.CLOSE_OP:  # the episode's end in a process the server reuses
                     if failed:
                         break
-                    closing, env = env, None
-                    closing.close()  # (raising: the process ends, and its server starts it anew)
+                    if request["keep_env"]:
+                        env.close_episode()
+                    else:
+                        closing, env, env_key = env, None, None
+                        closing.close()  # (raising: the process ends, and its server starts it anew)
                     conn.send({})
                     continue
                 try:
                     if request["op"] == cls.STEP_OP:
                         reply = env.step(request["action"])
                     else:  # open or warm up
-                        env = cls(**request["env_args"])
+                        key = cls.process_affinity_key(request["env_args"])
+                        if env is not None:
+                            if key is None or key != env_key:
+                                raise RuntimeError(
+                                    f"warm process holds affinity key {env_key!r}, cannot open {key!r} without restart"
+                                )
+                        else:
+                            env = cls(**request["env_args"])
+                            env_key = key
                         result = env.open()  # an open's reply: with the facts of the process that simulates it
                         reply = {**result, "simulator": simulator_facts()} if request["op"] == cls.OPEN_OP else {}
                 except EpisodeLost:  # the env cannot go on: the process ends, and its episode is lost

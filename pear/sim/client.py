@@ -94,20 +94,36 @@ class StatefulClient(BaseClient):
 
     def __init__(self, env_class: type[StatefulEnv]) -> None:
         super().__init__(env_class)
+        self.env_class = env_class
         self.server_by_uid: dict[str, Any] = {}  # the server each open episode acquired
+        self.key_by_uid: dict[str, str | None] = {}  # its affinity key (None: non-affinity pool path)
 
     async def open(self, uid: str, env_args: dict[str, Any]) -> EnvResult:
         """Acquires a server for the episode ``uid`` of ``env_args`` (waiting for one) and returns the episode's initial
         observation."""
+        key = self.env_class.process_affinity_key(env_args)
         while True:
-            server = await self.server_pool.acquire.remote()
+            server = (
+                await self.server_pool.acquire_for.remote(key)
+                if key is not None
+                else await self.server_pool.acquire.remote()
+            )
             self.server_by_uid[uid] = server  # the episode's close releases it, whatever the open's outcome
+            self.key_by_uid[uid] = key
             try:
                 return self._result(await server.open.remote(uid, env_args))
             except ActorDiedError:  # gone for good: it stays out of the pool, and the open goes to another server
                 del self.server_by_uid[uid]
+                self.key_by_uid.pop(uid, None)
+                if key is not None:
+                    await self.server_pool.release_for.remote(None, key, False)
             except ActorUnavailableError:  # Ray is starting it again: back in the pool, the open goes to another one
-                await self.server_pool.release.remote(self.server_by_uid.pop(uid))
+                released = self.server_by_uid.pop(uid)
+                self.key_by_uid.pop(uid, None)
+                if key is not None:
+                    await self.server_pool.release_for.remote(released, key, False)
+                else:
+                    await self.server_pool.release.remote(released)
 
     async def step(self, uid: str, action: Any) -> EnvResult:
         """Carries out ``action`` in the episode ``uid`` and returns the result."""
@@ -121,14 +137,21 @@ class StatefulClient(BaseClient):
     async def close(self, uid: str) -> None:
         """Ends the episode ``uid`` on its server and releases the server."""
         server = self.server_by_uid.pop(uid, None)
+        key = self.key_by_uid.pop(uid, None)
         if server is None:  # (none when the open never got a server)
             return
 
+        kept_warm = False
         try:
-            await server.close.remote(uid)
+            kept_warm = bool(await server.close.remote(uid))
         except ActorDiedError:  # gone for good: it stays out of the pool
+            if key is not None:
+                await self.server_pool.release_for.remote(None, key, False)
             return
         except ActorUnavailableError:  # Ray is starting it again: back in the pool all the same
             pass
 
-        await self.server_pool.release.remote(server)
+        if key is not None:
+            await self.server_pool.release_for.remote(server, key, kept_warm)
+        else:
+            await self.server_pool.release.remote(server)

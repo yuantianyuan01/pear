@@ -8,6 +8,7 @@ import socket
 import threading
 import time
 import traceback
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from enum import Enum
 from pathlib import Path
@@ -53,6 +54,9 @@ class Server:
         self.processes, max_concurrent_start_n = env_class.setup_env(context)
         self.states = [ProcessState.UNAVAILABLE] * len(self.processes)
         self.episode_uids: list[str | None] = [None] * len(self.processes)
+        # the affinity key currently loaded in each process (None: fresh/cold), and warm idle processes by key
+        self.process_keys: list[str | None] = [None] * len(self.processes)
+        self.warm_indices: dict[str, deque[int]] = {}
         # the episodes each process opened since its start, and how many one start hosts before it is started anew
         self.episode_ns = [0] * len(self.processes)
         self.episodes_per_process = env_class.episodes_per_process(config)
@@ -104,8 +108,19 @@ class Server:
 
     async def open(self, uid: str, env_args: dict[str, Any]) -> bytes:
         """Returns an idle process's reply to the open of the episode ``uid`` of ``env_args`` as the process pickled it;
-        the process keeps the episode until its close."""
+        the process keeps the episode until its close. When ``env_args`` has an affinity key and a warm idle process of
+        that key is already loaded on this server, reuses it directly without waiting on ``open_permits``."""
+        key = self.env_class.process_affinity_key(env_args)
+        index = self._acquire_warm(uid, key) if key is not None else None
+        if index is not None:
+            self.episode_ns[index] += 1
+            return await self._call(
+                index, {"op": StatefulEnv.OPEN_OP, "env_args": env_args}, self.env_class.OPEN_TIMEOUT_S
+            )
+
         index = await self._acquire(uid)
+        with self.state_condition:
+            self.process_keys[index] = key
         self.episode_ns[index] += 1
         async with self.open_permits:
             return await self._call(
@@ -120,23 +135,47 @@ class Server:
 
         return await self._call(index, {"op": StatefulEnv.STEP_OP, "action": action}, self.env_class.STEP_TIMEOUT_S)
 
-    async def close(self, uid: str) -> None:
+    async def close(self, uid: str) -> bool:
         """Ends the episode ``uid``: its process closes it and takes the next episode while it hosted fewer than the
         family's episodes per process; else (or when a request of its episodes raised) it exits, and its daemon starts
-        it again."""
+        it again. Returns True if the process stayed warm under its affinity key."""
         index = self._index(uid)
         if index is None:  # (the episode was lost with its process)
-            return
+            return False
         if self.episode_ns[index] >= self.episodes_per_process:
             self._restart(index)
-            return
+            return False
+        key = self.process_keys[index]
+        keep_env = key is not None
         try:
-            await self._call(index, {"op": StatefulEnv.CLOSE_OP}, self.env_class.CLOSE_TIMEOUT_S)
+            await self._call(
+                index, {"op": StatefulEnv.CLOSE_OP, "keep_env": keep_env}, self.env_class.CLOSE_TIMEOUT_S
+            )
         except EpisodeLost:  # it ended instead (after a failed request) or hung: its daemon starts it again
-            return
+            return False
         with self.state_condition:
             self.episode_uids[index] = None
+        if keep_env:
+            self._release_warm(index, key)
+            return True
         self._release(index)
+        return False
+
+    def evict_warm(self, key: str) -> None:
+        """Restarts one idle warm process of ``key`` so its slot returns cold to ``idle_indices``."""
+        with self.state_condition:
+            bucket = self.warm_indices.get(key)
+            while bucket:
+                index = bucket.popleft()
+                if self.states[index] == ProcessState.IDLE and self.process_keys[index] == key:
+                    if not bucket:
+                        del self.warm_indices[key]
+                    break
+            else:
+                if bucket is not None:
+                    del self.warm_indices[key]
+                return
+        self._restart(index)
 
     def _daemon(self, index: int, first_start: Future) -> None:
         """Keeps process ``index`` running for the server's life and resolves ``first_start`` with the outcome of its
@@ -164,6 +203,7 @@ class Server:
                 with self.state_condition:
                     self.state_condition.wait_for(lambda: self.states[index] != ProcessState.IN_USE)
                     self.states[index] = ProcessState.UNAVAILABLE
+                    self.process_keys[index] = None
                 process.close()
                 if process.poll() != 0:  # 0: its episode ended
                     self.log(f"{process.name} exited with {process.poll()} after start {process.start_n}")
@@ -206,6 +246,28 @@ class Server:
         self._restart(index)
         raise EpisodeLost(f"{self.name} {process.name} after start {process.start_n}: {type(error).__name__}: {error}")
 
+    def _acquire_warm(self, uid: str, key: str) -> int | None:
+        """Acquires an idle warm process of ``key`` on this server, or None if none is live."""
+        with self.state_condition:
+            bucket = self.warm_indices.get(key)
+            while bucket:
+                index = bucket.popleft()
+                if self.states[index] == ProcessState.IDLE and self.process_keys[index] == key:
+                    if not bucket:
+                        del self.warm_indices[key]
+                    self.states[index], self.episode_uids[index] = ProcessState.IN_USE, uid
+                    return index
+            if bucket is not None:
+                del self.warm_indices[key]
+            return None
+
+    def _release_warm(self, index: int, key: str) -> None:
+        """Releases process ``index`` as idle while keeping it warm under affinity ``key``."""
+        with self.state_condition:
+            self.states[index] = ProcessState.IDLE
+            self.warm_indices.setdefault(key, deque()).append(index)
+            self.state_condition.notify_all()
+
     def _release(self, index: int) -> None:
         """Releases process ``index`` as idle (past its start, or after a stateless call) for the next call to
         acquire."""
@@ -219,7 +281,11 @@ class Server:
         and leaves it unavailable until its daemon started it again."""
         self.processes[index].close()
         with self.state_condition:
-            self.states[index], self.episode_uids[index] = ProcessState.UNAVAILABLE, None
+            self.states[index], self.episode_uids[index], self.process_keys[index] = (
+                ProcessState.UNAVAILABLE,
+                None,
+                None,
+            )
             self.state_condition.notify_all()
 
     def _index(self, uid: str) -> int | None:
@@ -244,6 +310,13 @@ class ServerPool:
         server_class = ray.remote(Server).options(max_restarts=self.SERVER_MAX_RESTARTS, **env_class.SERVER_RESOURCES)
         self.servers = [server_class.remote(env_class, config) for _ in range(server_n)]
         self.free_servers: asyncio.Queue[ActorHandle] = asyncio.Queue()
+        # Affinity-keyed scheduling (used by acquire_for / release_for when the env sets process_affinity_key)
+        self.max_per_key = env_class.max_processes_per_key(config)
+        self.pool_cond = asyncio.Condition()
+        self.cold_servers: deque[ActorHandle] = deque()
+        self.warm_by_key: dict[str, deque[ActorHandle]] = {}
+        self.warm_lru: deque[tuple[ActorHandle, str]] = deque()
+        self.in_use_by_key: dict[str, int] = {}
 
     @classmethod
     def start(cls, env_class: type[BaseEnv], config: dict) -> ActorHandle:
@@ -283,6 +356,7 @@ class ServerPool:
             for server, process_n in zip(self.servers, process_ns):
                 if index < process_n:
                     self.free_servers.put_nowait(server)
+                    self.cold_servers.append(server)
 
     async def acquire(self) -> ActorHandle:
         """Takes a free server off the free list (waiting for one) and returns it."""
@@ -291,6 +365,66 @@ class ServerPool:
     async def release(self, server: ActorHandle) -> None:
         """Puts ``server`` back in the free list (on the pool's event loop, like every change of the list)."""
         self.free_servers.put_nowait(server)
+
+    async def acquire_for(self, key: str) -> ActorHandle:
+        """Acquires a server for affinity ``key``, preferring a server already holding a warm idle process of ``key``,
+        then a cold slot, then LRU-evicting an idle warm process of another key; caps concurrent in-use episodes per
+        key at ``max_per_key`` when set."""
+        while True:
+            evict: tuple[ActorHandle, str] | None = None
+            async with self.pool_cond:
+                while True:
+                    under_cap = self.max_per_key is None or self.in_use_by_key.get(key, 0) < self.max_per_key
+                    has_slot = bool(self.warm_by_key.get(key) or self.cold_servers or self.warm_lru)
+                    if under_cap and has_slot:
+                        break
+                    await self.pool_cond.wait()
+
+                bucket = self.warm_by_key.get(key)
+                if bucket:
+                    server = bucket.popleft()
+                    if not bucket:
+                        del self.warm_by_key[key]
+                    self.warm_lru.remove((server, key))
+                    self.in_use_by_key[key] = self.in_use_by_key.get(key, 0) + 1
+                    return server
+                if self.cold_servers:
+                    server = self.cold_servers.popleft()
+                    self.in_use_by_key[key] = self.in_use_by_key.get(key, 0) + 1
+                    return server
+
+                server, old_key = self.warm_lru.popleft()
+                old_bucket = self.warm_by_key[old_key]
+                old_bucket.remove(server)
+                if not old_bucket:
+                    del self.warm_by_key[old_key]
+                self.in_use_by_key[key] = self.in_use_by_key.get(key, 0) + 1
+                evict = (server, old_key)
+
+            # Evict outside the pool lock so other keys do not block on RPC
+            server, old_key = evict
+            try:
+                await server.evict_warm.remote(old_key)
+                return server
+            except Exception:  # server died or restarting: drop slot and retry
+                await self.release_for(None, key, kept_warm=False)
+
+    async def release_for(self, server: ActorHandle | None, key: str, kept_warm: bool = False) -> None:
+        """Releases an episode of affinity ``key``; puts ``server`` back into ``warm_by_key[key]`` if ``kept_warm``,
+        into ``cold_servers`` if alive and cold, or drops the slot if ``server`` is None (dead)."""
+        async with self.pool_cond:
+            remaining = self.in_use_by_key[key] - 1
+            if remaining > 0:
+                self.in_use_by_key[key] = remaining
+            else:
+                del self.in_use_by_key[key]
+            if server is not None:
+                if kept_warm:
+                    self.warm_by_key.setdefault(key, deque()).append(server)
+                    self.warm_lru.append((server, key))
+                else:
+                    self.cold_servers.append(server)
+            self.pool_cond.notify_all()
 
     @staticmethod
     def name_of(env_class: type[BaseEnv]) -> str:
