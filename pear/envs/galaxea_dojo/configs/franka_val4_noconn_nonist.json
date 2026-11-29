@@ -1,0 +1,85 @@
+{
+  "env_class": "pear.envs.galaxea_dojo.env.GalaxeaDojoFrankaEnv",
+  "data_source": "task",
+  "env": [
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
+        "move",
+        "rotate",
+        "offset",
+        "offset_above",
+        "grip_move",
+        "grip_rotate"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "50-53"
+    },
+    {
+      "task": [
+        "Appliance-TableLamp-v0"
+      ],
+      "reset_point": [
+        "episode_start"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "50-53"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_grasp",
+        "grasped",
+        "pre_place"
+      ],
+      "mode": [
+        "move",
+        "rotate",
+        "offset",
+        "offset_above"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "50-51"
+    },
+    {
+      "task": [
+        "Appliance-Toaster-v0"
+      ],
+      "reset_point": [
+        "pre_serve"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "50-51"
+    },
+    {
+      "task": [
+        "Appliance-AirFryer-v0",
+        "Appliance-Microwave-v0",
+        "Appliance-Oven-v0",
+        "Appliance-RiceCooker-v0"
+      ],
+      "reset_point": [
+        "pre_reclose"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "50-51"
+    }
+  ]
+}

@@ -174,7 +174,36 @@ def test_an_episode_runs_on_galaxea_dojo_s_env_of_its_task(galaxea_dojo):
     assert open_result["actions"] == [] and open_result["rewards"] == [] and not open_result["done"]
     assert step_result["actions"] == [FRANKA_ACTION] and step_result["rewards"] == [0.0]
     assert step_result["outcome"] == "reached" and step_result["env_end_reason"] is None
+    assert step_result["env_failure_flags"] is None
     assert step_result["state"]["arm"]["z"] == 2.0 and step_result["state"]["arm"]["roll"] == 2.04  # rounded
+
+
+def test_a_failure_records_its_env_failure_flags_captured_before_reset(galaxea_dojo):
+    galaxea_dojo.env.unwrapped.instructions = ["move the mug"]
+    galaxea_dojo.env.unwrapped.fallen = Tensor([False])
+
+    def get_dones():
+        galaxea_dojo.env.unwrapped.extras = {
+            "affordance_violation": Tensor([True]),
+            "collision_violation": Tensor([False]),
+        }
+        return (None, None)
+
+    galaxea_dojo.env.unwrapped._get_dones = get_dones
+    env = GalaxeaDojoFrankaEnv(**FRANKA_ARGS)
+    env.open()
+    Controller.outcome = "done"
+    Controller.info = info(failure=True)
+    Controller.next_extras = {"affordance_violation": Tensor([False]), "collision_violation": Tensor([False])}
+
+    result = env.step(FRANKA_ACTION)
+
+    assert result["done"] and result["env_end_reason"] == "failure"
+    assert result["env_failure_flags"] == {
+        "affordance_violation": True,
+        "collision_violation": False,
+        "fallen": False,
+    }
 
 
 def test_a_call_s_video_holds_each_of_its_control_steps_frames_with_the_cameras_side_by_side(galaxea_dojo):

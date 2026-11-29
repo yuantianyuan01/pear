@@ -1,0 +1,159 @@
+{
+  "env_class": "pear.envs.galaxea_dojo.env.GalaxeaDojoFrankaEnv",
+  "data_source": "task",
+  "env": [
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
+        "move",
+        "rotate"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-13,16-49"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
+        "offset"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-14,16-49"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
+        "offset_above"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-13,15-49"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "initial"
+      ],
+      "mode": [
+        "grip_move",
+        "grip_rotate"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-49"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_grasp",
+        "grasped",
+        "pre_place"
+      ],
+      "mode": [
+        "move",
+        "offset"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-14,16-24"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_grasp",
+        "grasped",
+        "pre_place"
+      ],
+      "mode": [
+        "rotate"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-13,16-24"
+    },
+    {
+      "task": [
+        "Manipulate-v0"
+      ],
+      "reset_point": [
+        "pre_grasp",
+        "grasped",
+        "pre_place"
+      ],
+      "mode": [
+        "offset_above"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-24"
+    },
+    {
+      "task": [
+        "Appliance-TableLamp-v0"
+      ],
+      "reset_point": [
+        "episode_start"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-49"
+    },
+    {
+      "task": [
+        "Appliance-Toaster-v0"
+      ],
+      "reset_point": [
+        "pre_serve"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-23"
+    },
+    {
+      "task": [
+        "Appliance-AirFryer-v0",
+        "Appliance-Microwave-v0",
+        "Appliance-Oven-v0",
+        "Appliance-RiceCooker-v0"
+      ],
+      "reset_point": [
+        "pre_reclose"
+      ],
+      "enable_wrist_camera": [
+        true
+      ],
+      "seed": "0-11"
+    }
+  ]
+}

@@ -74,7 +74,8 @@ class GalaxeaDojoEnv(StatefulEnv):
     # steps on a GPU shared by the server's processes
     STEP_TIMEOUT_S = 600.0
     OUTCOMES = MotionController.OUTCOMES
-    LOG_KEYS = ("env_end_reason",)
+    LOG_KEYS = ("env_end_reason", "env_failure_flags")
+    FAILURE_FLAGS = ("affordance_violation", "collision_violation", "fallen")
     # galaxea_dojo's renderer options by the name a server's tool config picks (renderer, GalaxeaDojoProcesses), which
     # reaches its processes as GALAXEA_DOJO_RENDERER: Newton's Warp raytracer, fast and on any GPU (1.0-2.4 GB a
     # process); or RTX real-time path tracing at DLSS quality, truer light at 1.5-7x the step's time and 4-5 GB a process
@@ -119,6 +120,8 @@ class GalaxeaDojoEnv(StatefulEnv):
         self.camera_keys: list[str] = []  # the robot's cameras the task renders, in CAMERA_NAME_BY_KEY order
         self.time_limit_s: float | None = None  # the world's time limit (open)
         self.world_invalidated = False  # whether the task invalidated the world as the episode ended (open)
+        # failure sub-cause flags captured in _get_dones before the world resets on done (None until done)
+        self.end_failure_flags: dict[str, bool] | None = None
 
     @classmethod
     def session_cap(cls, config: dict[str, Any]) -> int:
@@ -244,10 +247,17 @@ class GalaxeaDojoEnv(StatefulEnv):
         def get_dones_reading_invalid() -> Any:
             dones = get_dones()
             self.world_invalidated = "reset_invalid" in unwrapped.extras and bool(unwrapped.extras["reset_invalid"][0])
+            flags = {}
+            for flag in self.FAILURE_FLAGS:
+                value = unwrapped.extras.get(flag, getattr(unwrapped, flag, None))
+                if value is not None:
+                    flags[flag] = bool(value[0])
+            self.end_failure_flags = flags or None
             return dones
 
         unwrapped._get_dones = get_dones_reading_invalid
         self.world_invalidated = False
+        self.end_failure_flags = None
 
         # the world's time limit: the families that set one per world (Manipulate by its reset point, the contact-rich
         # tasks) keep it in world_max_steps, the others' is their episode length
@@ -328,6 +338,7 @@ class GalaxeaDojoEnv(StatefulEnv):
             "outcome": outcome,
             "instruction": self.instruction,
             "env_end_reason": env_end_reason,
+            "env_failure_flags": self.end_failure_flags if env_end_reason == "failure" else None,
             "cameras": [self.ROBOT.CAMERA_NAME_BY_KEY[key] for key in self.camera_keys],
             "time_limit": self.time_limit_s,  # seconds
             # the call's control steps as its cameras rendered them, side by side (CallVideo's MP4; None: the open, or
@@ -442,7 +453,7 @@ class GalaxeaDojoArxEnv(GalaxeaDojoEnv):
     WARM_UP_EPISODES = ({"task": "Robodojo-StackBowls-v0", "reset_point": "eval_layout", "seed": 0},)  # eef_pose
     # its tasks are on galaxea_dojo's dev-pear-yty, before the action modes' rename: its tool pose is eef_pose
     ACTION_MODES = ("eef_pose",)
-    LOG_KEYS = ("env_end_reason", "process_score")
+    LOG_KEYS = ("env_end_reason", "env_failure_flags", "process_score")
 
     def _result(self, action: dict[str, Any] | None, outcome: str | None, video: bytes | None = None) -> EnvResult:
         """The result, with the task's partial progress (``process_score``, 0 to 1) as of its last control step (None
