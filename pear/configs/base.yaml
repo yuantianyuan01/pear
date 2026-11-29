@@ -41,6 +41,10 @@ episode_frames:
 # of fewer tokens than LOOP_CHECK_TOKENS is one call as without. A validation's episodes and an evaluation's run their
 # loops out (an evaluation refuses it). false: off, every turn one call
 loop_stop: false
+# A training episode ends as a failure (end_reason noop, rollout/end_reason/noop) after this many consecutive pure-zero
+# actions (every quantity of every part is 0, e.g. arm=0, gripper=0, clock.time=0; an intentional wait with
+# clock.time > 0 is NOT a noop). Validation/evaluation runs ignore it. 0: off
+noop_stop: 0
 
 algorithm:
   adv_estimator: grpo  # a sample's advantage within its group: no critic

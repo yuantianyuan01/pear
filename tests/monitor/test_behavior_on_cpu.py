@@ -12,7 +12,15 @@ import pytest
 
 from pear.envs.libero.env import LiberoEnv
 from pear.envs.robodojo.env import RoboDojoEnv
-from pear.monitor.behavior import BehaviorWindow, EnvClassSpec, is_one_arm, move, top_word_density, turn_coords
+from pear.monitor.behavior import (
+    BehaviorWindow,
+    EnvClassSpec,
+    is_one_arm,
+    move,
+    top_token_density,
+    top_word_density,
+    turn_coords,
+)
 from pear.monitor.rollout_window import RolloutWindows, window_stats
 
 ROLLOUT_N = 2  # the episodes of a prompt group
@@ -23,6 +31,7 @@ FAMILIES = (
     "robolab",
     "robodojo",
     "galaxea_dojo",
+    "robouniverse",
 )  # the packages of pear/envs with env classes
 STILL = {"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}  # an arm change of nothing
 ARM = ("x", "y", "z", "roll", "pitch", "yaw")
@@ -118,6 +127,16 @@ def test_a_turn_s_pixel_coordinates_are_those_of_its_thinking():
     # the thinking ends at the last </think>; a turn that never closed it is all thinking
     assert turn_coords("(10, 10)</think>(20, 20)</think>(30, 30)", "</think>") == 2
     assert turn_coords("Still looking: (10, 10) then (200, 300)", "</think>") == 2
+
+
+def test_top_token_density_catches_non_word_symbol_collapses():
+    # "~+~+..." has zero \w+ words (top_word_density is None), but top_token_density catches 500/1000 immediately
+    think_end_id = 999
+    ids = np.array([10, 11] * 20 + [think_end_id, 50, 51, 52], dtype=np.int32)
+    generated = np.ones(len(ids), dtype=bool)
+    assert top_word_density("~+" * 20 + "</think>ok", "</think>") is None
+    assert top_token_density(ids, generated, think_end_id) == pytest.approx(500.0)
+    assert top_token_density(ids, generated, None) is None
     # a family that does not think has no thinking to count in
     assert turn_coords("(10, 10)", None) == 0
 

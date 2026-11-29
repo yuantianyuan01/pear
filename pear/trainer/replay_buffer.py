@@ -19,18 +19,11 @@ class PearReplayBuffer(ReplayBufferAsync):
     with. With task sampling it hands each judged training group's outcome to ``record_group``, by the task its prompt
     is tagged with. With ``loop_penalty`` (a repetition penalty), a looping trajectory (a loop span or more in its
     extra_fields' loop_spans) fails for the training: the DAPO filter judges its group with its reward at 0
-    (_fail_loops), and the pass rates and the task sampler count the groups by the successes all the same. The looping
-    trajectories of a group the DAPO filter evicts then outlive it, tagged LOOP_ONLY_TAG, and the next batch takes them
-    alone, in the room of as many fewer groups as their sessions fill (a rollout_n each, rounded up): the trainer
-    trains them on their first loop's onset window alone (PearTrainerMixin._penalize_loops). A checkpoint's resume
-    drops those that wait (verl's _reissue_inflight_prompts drops a trajectory without its prompt)."""
+    (_fail_loops), and the pass rates and the task sampler count the groups by the successes all the same. Evicted
+    groups are discarded cleanly without displacing mixed groups from the next batch."""
 
     # the status of a restored prompt group that waits for room under the session cap, next to verl's own statuses
     QUEUED_STATUS = "queued"
-    # the tag of a looping trajectory kept from an evicted group
-    LOOP_ONLY_TAG = "loop_only"
-    # the share of a batch's groups whose room the loop-only trajectories may take; those past it are dropped
-    LOOP_ROOM_SHARE = 0.25
 
     def __init__(
         self,
@@ -52,8 +45,6 @@ class PearReplayBuffer(ReplayBufferAsync):
         self._judged_successes: dict[str, list[float]] = defaultdict(list)
         # the judged looping trajectories since the last sample, and those of them that succeeded: their rewards 0
         self._zeroed_episode_n = self._zeroed_success_n = 0
-        self._batch_loop_keys: list[str] = []  # the loop-only trajectories the batch being selected takes
-        self._dropped_loop_n = 0  # those dropped since the last sample, past the batch's room
         self.max_inflight_sessions = max_inflight_sessions
         self.max_inflight_sessions_by_tool = dict(max_inflight_sessions_by_tool or {})
         self.raise_run_fault = raise_run_fault  # raises the fault of the rollout that ends the run, once there is one
@@ -81,8 +72,6 @@ class PearReplayBuffer(ReplayBufferAsync):
             metrics[f"{self._metrics_prefix(partition_id)}/ready_groups"] = self._ready_group_n
         if self.loop_penalty and partition_id != "val":
             prefix = f"{self._metrics_prefix(partition_id)}/repetition"
-            # the loop-only trajectories past the room of the batches since the last sample (LOOP_ROOM_SHARE)
-            metrics[f"{prefix}/dropped_loop_only_rows"], self._dropped_loop_n = self._dropped_loop_n, 0
             # the looping trajectories of the groups judged since the last sample, all failures for the training, and
             # those of them that succeeded
             metrics[f"{prefix}/zeroed_episodes"], self._zeroed_episode_n = self._zeroed_episode_n, 0
@@ -96,52 +85,7 @@ class PearReplayBuffer(ReplayBufferAsync):
         # the batch's groups and those left over for a later one
         self._ready_group_n = len(sampleable_keys)
 
-        # the loop-only trajectories, oldest first, up to the batch's room for them, in the room of the groups they
-        # take; the selection leaves the groups they displace for a later batch
-        self._batch_loop_keys = []
-        if self.loop_penalty and partition_id != "val":
-            partition = self.partitions[partition_id]
-            loop_keys = sorted(
-                (key for key, tag in partition.items() if tag.get(self.LOOP_ONLY_TAG)),
-                key=lambda key: (partition[key]["global_steps"], key),
-            )
-            room = self.rollout_n * int(batch_size * self.LOOP_ROOM_SHARE)
-            self._batch_loop_keys, dropped_keys = loop_keys[:room], loop_keys[room:]
-            if dropped_keys:
-                tq.kv_clear(keys=dropped_keys, partition_id=partition_id)
-                for key in dropped_keys:
-                    del partition[key]
-                self._dropped_loop_n += len(dropped_keys)
-            batch_size -= -(-len(self._batch_loop_keys) // self.rollout_n)
-
         return super()._select_prompt_uids(partition_id, sampleable_keys, batch_size)
-
-    def _materialize_batch(
-        self, partition_id: str, selected_prompt_uids: list[str], partition_snapshot: dict[str, dict]
-    ) -> KVBatchMeta:
-        batch = super()._materialize_batch(partition_id, selected_prompt_uids, partition_snapshot)
-        loop_keys, self._batch_loop_keys = self._batch_loop_keys, []
-        if not loop_keys:
-            return batch
-
-        # the batch's now: the trainer clears them with its other trajectories once it trained on them
-        for key in loop_keys:
-            del self.partitions[partition_id][key]
-        return KVBatchMeta(
-            partition_id=partition_id,
-            keys=batch.keys + loop_keys,
-            tags=batch.tags + [partition_snapshot[key] for key in loop_keys],
-        )
-
-    def _evict_terminal_groups(
-        self, global_steps: int, partition_id: str, eviction_reasons: tuple[set[str], set[str], set[str], Counter]
-    ) -> tuple[set[str], int, int, dict]:
-        stale_uids, dapo_uids, failed_uids, _dapo_counts = eviction_reasons
-        # the looping trajectories of the groups the DAPO filter alone evicts (a stale or failed group's go with it)
-        if self.loop_penalty and partition_id != "val":
-            self._keep_loops(partition_id, dapo_uids - stale_uids - failed_uids)
-
-        return super()._evict_terminal_groups(global_steps, partition_id, eviction_reasons)
 
     def _dapo_filtered_keys(self, partition_id: str) -> tuple[set[str], Counter]:
         if self.loop_penalty and partition_id != "val":
@@ -183,37 +127,6 @@ class PearReplayBuffer(ReplayBufferAsync):
         tq.kv_batch_put(
             keys=zeroed_keys, partition_id=partition_id, fields=TensorDict(fields, batch_size=len(zeroed_keys))
         )
-
-    def _keep_loops(self, partition_id: str, uids: set[str]) -> None:
-        """Tags the looping trajectories of the groups ``uids`` LOOP_ONLY_TAG, in the transfer queue and here, so that
-        they outlive their groups' eviction (_clear_groups)."""
-        partition = self.partitions[partition_id]
-        keys = [key for key in partition if key.split("_")[0] in uids]
-        if not keys:
-            return
-
-        data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["extra_fields"])
-        loop_keys = []
-        for key, fields in zip(keys, data.pop("extra_fields").tolist(), strict=True):
-            if "loop_spans" not in fields and key in self.restored_keys:
-                continue
-            if fields["loop_spans"]:
-                loop_keys.append(key)
-        if not loop_keys:
-            return
-
-        tags = [{**partition[key], self.LOOP_ONLY_TAG: True} for key in loop_keys]
-        tq.kv_batch_put(keys=loop_keys, partition_id=partition_id, tags=tags)
-        partition.update(zip(loop_keys, tags, strict=True))
-
-    def _clear_groups(self, partition_id: str, uids: set[str]) -> None:
-        # a group's loop-only trajectories outlive it, until a batch takes them
-        partition = self.partitions[partition_id]
-        loop_only = {key: tag for key, tag in partition.items() if tag.get(self.LOOP_ONLY_TAG)}
-        for key in loop_only:
-            del partition[key]
-        super()._clear_groups(partition_id, uids)
-        partition.update(loop_only)
 
     def _sync_metadata_from_transfer_queue(self) -> None:
         self.raise_run_fault()

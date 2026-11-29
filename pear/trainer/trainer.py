@@ -158,6 +158,9 @@ class PearTrainerMixin(SessionCapMixin):
         length_bonus = float(config.length_bonus)
         if not 0.0 <= length_bonus <= self.MAX_LENGTH_BONUS:
             raise ValueError(f"length_bonus={length_bonus}: from 0 (off) to {self.MAX_LENGTH_BONUS}")
+        length_bonus_floor = float(config.get("length_bonus_floor", 0.0))
+        if length_bonus_floor < 0.0:
+            raise ValueError(f"length_bonus_floor={length_bonus_floor}: 0 (off) or generated tokens floor >= 0")
         # without the DAPO filter an all-success group would train on its length bonus alone, which the GRPO std
         # normalization turns into full-size advantages
         if length_bonus > 0.0 and not config.algorithm.filter_groups.enable:
@@ -179,6 +182,9 @@ class PearTrainerMixin(SessionCapMixin):
         # an episode ended at its first loop lacks all after it, of which only the repetition penalty trains nothing
         if config.loop_stop and repetition_penalty == 0.0:
             raise ValueError("loop_stop=true requires repetition_penalty > 0")
+        noop_stop = int(config.get("noop_stop", 0))
+        if noop_stop < 0:
+            raise ValueError(f"noop_stop={noop_stop}: 0 (off) or consecutive pure-zero actions >= 1")
 
         super().__init__(config)
         # restored in-flight prompt groups the refill sends first, under the session cap
@@ -218,6 +224,8 @@ class PearTrainerMixin(SessionCapMixin):
             prior_strength=float(task_sampling.prior_strength),
             epsilon=float(task_sampling.epsilon),
             seed=int(task_sampling.seed),
+            pool_families=bool(task_sampling.pool_families),
+            task_weight_power=float(task_sampling.task_weight_power),
         )
         # the replay buffer, built before the dataset, hands the sampler the outcome of each group it judges
         self.replay_buffer.record_group = self.task_sampler.record_group
@@ -605,22 +613,20 @@ class PearTrainerMixin(SessionCapMixin):
         so that neither staying in the loop nor leaving it gets credit. A cut token gets the advantage 0 and is out of
         response_mask and loss_mask, so that neither the loss nor its token-mean's count of the mini-batch's tokens
         takes it. The tokens before the window, the way into the loop, keep GRPO's advantage, a looping episode's that
-        of a failure. A loop-only trajectory (tagged PearReplayBuffer.LOOP_ONLY_TAG: a looping one of a group the DAPO
-        filter evicted, alone in the batch) trains on its window alone, every other token out of the loss. The rows with
-        a span, the loop-only ones, the window tokens and the cut tokens (those after the window, of the loop-only rows
-        too) go to rollout/repetition/*. A trajectory a checkpoint's transfer queue held may come from an agent loop
-        that recorded no loop spans: it has none."""
+        of a failure. The rows with a span, the window tokens and the cut tokens go to rollout/repetition/*. A
+        trajectory a checkpoint's transfer queue held may come from an agent loop that recorded no loop spans: it has
+        none."""
         penalty = float(self.config.repetition_penalty)
         rows = [(key, tag) for key, tag in zip(batch.keys, batch.tags, strict=True) if not tag.get("is_padding", False)]
         data = tq.kv_batch_get(
             keys=[key for key, _ in rows], partition_id=batch.partition_id, select_fields=["extra_fields"]
         )
-        spans = {}  # by key: its loop spans and whether it is loop-only
-        for (key, tag), fields in zip(rows, data.pop("extra_fields").tolist(), strict=True):
+        spans = {}  # by key: its loop spans
+        for (key, _), fields in zip(rows, data.pop("extra_fields").tolist(), strict=True):
             if "loop_spans" not in fields and key in self._restored_keys:
                 continue
             if fields["loop_spans"]:
-                spans[key] = (fields["loop_spans"], bool(tag.get(PearReplayBuffer.LOOP_ONLY_TAG)))
+                spans[key] = fields["loop_spans"]
 
         window_n = cut_n = 0
         if spans:
@@ -629,7 +635,7 @@ class PearTrainerMixin(SessionCapMixin):
             data = tq.kv_batch_get(keys=keys, partition_id=batch.partition_id, select_fields=fields)
             advantages, response_masks, loss_masks = (list(data[field].unbind()) for field in fields)
             for row, key in enumerate(keys):
-                key_spans, loop_only = spans[key]
+                key_spans = spans[key]
                 generated = response_masks[row].bool()
                 for start, end in key_spans:
                     if not 0 <= start < end <= len(generated):
@@ -641,7 +647,7 @@ class PearTrainerMixin(SessionCapMixin):
                 window[max(onset - LOOP_ONSET_WINDOW, 0) : window_end] = True
                 window &= generated
                 cut[:window_end] = False
-                trained = window if loop_only else generated & ~cut  # the tokens the loss takes
+                trained = generated & ~cut  # the tokens the loss takes
                 penalized = torch.full_like(advantages[row], -penalty)
                 kept = torch.where(trained, advantages[row], torch.zeros_like(advantages[row]))
                 advantages[row] = torch.where(window, penalized, kept)
@@ -656,22 +662,20 @@ class PearTrainerMixin(SessionCapMixin):
             tq.kv_batch_put(keys=keys, partition_id=batch.partition_id, fields=TensorDict(output, batch_size=len(keys)))
 
         metrics["rollout/repetition/penalized_rows"] = len(spans)
-        metrics["rollout/repetition/loop_only_rows"] = sum(loop_only for _, loop_only in spans.values())
         metrics["rollout/repetition/window_tokens"] = window_n
         metrics["rollout/repetition/cut_tokens"] = cut_n
 
     def _shape_scores(self, data: DataProto, batch_keys: list[str], metrics: dict) -> None:
-        """The length bonus of each group's successes (length_bonus: λ), in the rewards GRPO's advantages take: a success
-        of L generated tokens (its response_mask: thinking and answers, no observation) gets 1 + λ (0.5 - (L - Lmin) /
-        (Lmax - Lmin)), Lmin and Lmax its group's successes' fewest and most, when the group has two successes or more
-        of different lengths. The batch holds every trajectory of its groups (verl's sample takes a group whole, its
-        restored and resumed sessions included) and each group once; the replay buffer judged them by their rm_scores,
-        the successes (a looping one's 0 under the repetition penalty: PearReplayBuffer._fail_loops, a failure here),
-        which stay as they are, and so does every success metric. The bonuses applied, over the successes they apply
-        to, and their groups go to rollout/length_bonus/* (0 when none applies). Off (λ = 0): no change, no metric."""
+        """The length bonus of each group's successes (length_bonus: λ), in the rewards GRPO's advantages take.
+        When length_bonus_floor == 0 (symmetric): a success of L generated tokens gets
+        1 + λ (0.5 - (L - Lmin) / (Lmax - Lmin)), in [1 - λ/2, 1 + λ/2], when the group has two successes or more of
+        different lengths. When length_bonus_floor > 0 (one-sided dead-zone penalty): any success with L <= floor keeps
+        reward 1.0 untouched; only successes above floor are penalized via 1 - λ (max(L, floor) - floor) /
+        (Lmax - floor), in [1 - λ, 1]. A failure's reward stays 0, and so does every success metric."""
         length_bonus = float(self.config.length_bonus)
         if length_bonus == 0.0:
             return
+        floor = float(self.config.get("length_bonus_floor", 0.0))
 
         # one trajectory per session: the agent loop's single output
         sessions = [key.rsplit("_", 1)[0] for key in batch_keys]
@@ -693,10 +697,17 @@ class PearTrainerMixin(SessionCapMixin):
             rows = rows[successes[rows] == 1.0]
             if len(rows) < 2:
                 continue
-            shortest, longest = lengths[rows].min(), lengths[rows].max()
-            if shortest == longest:
-                continue
-            bonus = length_bonus * (0.5 - (lengths[rows] - shortest) / (longest - shortest))
+            if floor > 0.0:
+                effective = lengths[rows].clamp(min=floor)
+                shortest, longest = effective.min(), effective.max()
+                if shortest == longest:
+                    continue
+                bonus = -length_bonus * (effective - floor) / (longest - floor)
+            else:
+                shortest, longest = lengths[rows].min(), lengths[rows].max()
+                if shortest == longest:
+                    continue
+                bonus = length_bonus * (0.5 - (lengths[rows] - shortest) / (longest - shortest))
             rewards[rows] = (1.0 + bonus).to(rewards.dtype)
             bonuses.append(bonus)
 

@@ -33,22 +33,26 @@ algorithm:
 # group, before its advantages
 # (PearTrainerMixin._shape_scores); no validation episode is. 0: off, the rewards are the successes; at most 0.5
 length_bonus: 0.0
+# dead-zone floor for length_bonus (generated tokens per episode; 0: symmetric bonus over all successes as before).
+# When > 0, length shaping becomes a one-sided penalty: any success with L <= length_bonus_floor keeps reward 1.0
+# untouched (no compression pressure on concise reasoning), and only successes above the floor are penalized down to
+# 1 - length_bonus at the group's longest success.
+length_bonus_floor: 0
 # a of the repetition penalty of looping episodes (a turn's loop: pear.agent_loop.repetition, each from its onset to
 # its end). An episode with a loop in any turn fails for the training: its reward, by which GRPO and the DAPO filter
 # judge it, is 0 (PearReplayBuffer._fail_loops), and a looping success gets no length bonus; its success stays the
 # env's, which every success metric, the filter's pass rates (avg@n) and the task sampler's counts read. A group whose
-# successes loop in part is mixed for the filter so, one whose episodes all fail or loop is evicted. Of its first loop,
-# the generated tokens of [onset - W, onset + W) (W = 64: LOOP_ONSET_WINDOW, its entry) get the advantage -a over
-# GRPO's; every generated token after that window leaves the loss (out of the token-mean's count too): the rest of the
-# loop, its exit, the later turns and their loops, so that neither staying in a loop nor leaving it gets credit. Its
-# tokens before the window, the way into the loop, keep GRPO's advantage, a looping episode's that of a failure. A
-# looping episode of a group the DAPO filter evicts trains on its first loop's window alone, in the room of fewer groups
-# of the next batch (PearTrainerMixin._penalize_loops, PearReplayBuffer.LOOP_ROOM_SHARE). It requires the DAPO filter
-# on its canonical reward (algorithm.filter_groups.enable=true, metric=reward). Counted per step: rollout/repetition/*
+# successes loop in part is mixed for the filter so, one whose episodes all fail or loop is evicted without displacing
+# mixed groups from the next batch. Of a kept looping trajectory's first loop, the generated tokens of
+# [onset - W, onset + W) (W = 64: LOOP_ONSET_WINDOW, its entry) get the advantage -a over GRPO's; every generated token
+# after that window leaves the loss (out of the token-mean's count too): the rest of the loop, its exit, the later
+# turns and their loops, so that neither staying in a loop nor leaving it gets credit. Its tokens before the window,
+# the way into the loop, keep GRPO's advantage, a looping episode's that of a failure. It requires the DAPO filter on
+# its canonical reward (algorithm.filter_groups.enable=true, metric=reward). Counted per step: rollout/repetition/*
 # (the loops, on or off; on: the rows, their windows' tokens, window_tokens, and those cut after them, cut_tokens) and
-# training/repetition/* (on: the judged looping episodes, zeroed_episodes, and successes among them, zeroed_successes;
-# the loop-only rows dropped). With loop_stop (base.yaml) a training episode ends at its first loop: its generation
-# stops about where its training does. 0: off
+# training/repetition/* (on: the judged looping episodes, zeroed_episodes, and successes among them, zeroed_successes).
+# With loop_stop (base.yaml) a training episode ends at its first loop: its generation stops about where its training
+# does. 0: off
 repetition_penalty: 0.0
 # task-adaptive sampling (pear.trainer.task_sampler.TaskSampler): the trainer draws the training rows itself, each
 # family (a row's env class) at its share of the rows, so the episode files' mix of the families stays. An env class of
@@ -63,6 +67,11 @@ task_sampling:
   decay: 0.9  # a step's discount of a task's counted outcomes: a memory of about 1 / (1 - decay) steps
   prior_strength: 2.0  # episodes: of its data source's pass rate a task starts from, of its family's a data source
   seed: 0  # of the draws, whose generator a checkpoint keeps
+  # true: pool all adapted families' tasks into one unified pool (no fixed per-family row share); requires all families
+  # of the training files to be listed in env_classes
+  pool_families: false
+  # exponent alpha on each task's row count for its base prior weight (0.0: equal per task, 0.5: sqrt of task rows)
+  task_weight_power: 0.0
   # the state a launch starts from when the checkpoint it resumes from has none (python -m pear.trainer.task_sampler
   # writes one from a run's EPISODE_END lines); a checkpoint's own state goes before it
   warm_start: null

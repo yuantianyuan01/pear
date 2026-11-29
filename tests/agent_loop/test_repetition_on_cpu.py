@@ -9,6 +9,8 @@ from pear.agent_loop.repetition import (
     LOOP_ONSET_RUN,
     LOOP_RUN_MAX_PERIOD,
     LOOP_RUN_TOKENS,
+    LOOP_SHORT_RUN_MAX_PERIOD,
+    LOOP_SHORT_RUN_TOKENS,
     LOOP_WINDOW,
     loop_spans,
 )
@@ -78,7 +80,7 @@ def test_a_turn_shorter_than_the_window_has_a_run_s_loop_alone():
     assert loop_spans(text(300) + repeated([PINCH], LOOP_WINDOW - 400)) == [(301, LOOP_WINDOW - 100)]
 
 
-@pytest.mark.parametrize(("repeats", "loops"), [(LOOP_RUN_TOKENS, True), (LOOP_RUN_TOKENS - 1, False)])
+@pytest.mark.parametrize(("repeats", "loops"), [(LOOP_SHORT_RUN_TOKENS, True), (LOOP_SHORT_RUN_TOKENS - 1, False)])
 def test_a_word_repeated_is_a_loop_from_loop_run_tokens_repeats_on(repeats, loops):
     # " pinch" once, then ``repeats`` times more, each the token before it, then thinking that goes on
     turn = text(300) + [PINCH] * (repeats + 1) + text(300, first=5000)
@@ -88,10 +90,11 @@ def test_a_word_repeated_is_a_loop_from_loop_run_tokens_repeats_on(repeats, loop
 
 @pytest.mark.parametrize("period", range(2, LOOP_RUN_MAX_PERIOD + 1))
 def test_a_unit_of_up_to_loop_run_max_period_tokens_repeated_over_a_run_is_a_loop_from_its_first_repeat(period):
+    threshold = LOOP_SHORT_RUN_TOKENS if period <= LOOP_SHORT_RUN_MAX_PERIOD else LOOP_RUN_TOKENS
     unit = text(period, first=5000)
-    turn = text(300) + repeated(unit, period + LOOP_RUN_TOKENS) + text(300, first=8000)
+    turn = text(300) + repeated(unit, period + threshold) + text(300, first=8000)
 
-    assert loop_spans(turn) == [(300 + period, 300 + period + LOOP_RUN_TOKENS)]
+    assert loop_spans(turn) == [(300 + period, 300 + period + threshold)]
 
 
 def test_a_unit_longer_than_loop_run_max_period_repeated_short_of_the_window_is_none():

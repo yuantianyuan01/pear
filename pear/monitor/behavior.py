@@ -105,6 +105,21 @@ def top_word_density(text: str, think_end: str | None) -> float | None:
     return 1000 * max(words.values()) / words.total()
 
 
+def top_token_density(token_ids: np.ndarray, generated: np.ndarray, think_end_id: int | None) -> float | None:
+    """The count of the most frequent generated token ID per 1000 thinking tokens (catches symbol collapses such as
+    ``~+~+`` that WORD's ``\\w+`` misses); None without thinking tokens or in a family that does not think."""
+    if think_end_id is None:
+        return None
+
+    think_ends = np.flatnonzero(token_ids == think_end_id)
+    thinking = token_ids[: think_ends[-1]][generated[: think_ends[-1]]] if think_ends.size else token_ids[generated]
+    if not thinking.size:
+        return None
+
+    _, counts = np.unique(thinking, return_counts=True)
+    return float(1000.0 * counts.max() / thinking.size)
+
+
 def move(action: dict[str, dict[str, float]], executed: int, outcome: str | None) -> dict[str, Any]:
     """An action of a one-arm family that the environment carried out, as the move metrics read it: the arm's
     translation in cm (the length of its x, y, z change, by math.hypot: a huge change, which the protocol lets through
@@ -202,6 +217,7 @@ class BehaviorWindow:
         self.loop_episode_n: collections.Counter[str] = collections.Counter()
         self.loop_token_n: collections.Counter[str] = collections.Counter()
         self.top_word_densities = {name: array.array("d") for name in self.env_classes}
+        self.top_token_densities = {name: array.array("d") for name in self.env_classes}
 
     def add(self, record: dict[str, Any]) -> None:
         """An episode that ended in the window."""
@@ -239,6 +255,8 @@ class BehaviorWindow:
         self.loop_episode_n[name] += loop_turns > 0
         self.loop_token_n[name] += record["loop_tokens"]
         self.top_word_densities[name].extend(record["top_word_densities"])
+        if "top_token_densities" in record:
+            self.top_token_densities[name].extend(record["top_token_densities"])
 
     def metrics(self) -> dict[str, float]:
         """The window's rollout/grounding/*, rollout/move/*, rollout/think_cap/* and rollout/repetition/* metrics under
@@ -268,6 +286,9 @@ class BehaviorWindow:
             if self.top_word_densities[name]:
                 metrics[f"{prefix}top_word_density/mean"] = float(np.mean(self.top_word_densities[name]))
                 metrics[f"{prefix}top_word_density/p90"] = float(np.percentile(self.top_word_densities[name], 90))
+            if self.top_token_densities[name]:
+                metrics[f"{prefix}top_token_density/mean"] = float(np.mean(self.top_token_densities[name]))
+                metrics[f"{prefix}top_token_density/p90"] = float(np.percentile(self.top_token_densities[name], 90))
         for name in one_arm_names:
             prefix = f"rollout/move/by_env/{name}/"
             metrics[f"{prefix}actions"] = sum(len(self.translations[name, cls]) for cls in self.CLASSES)

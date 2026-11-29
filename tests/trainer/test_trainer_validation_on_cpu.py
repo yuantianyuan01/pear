@@ -330,6 +330,7 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
         "rollout/end_reason/parse": 0,
         "rollout/end_reason/budget": 0,
         "rollout/end_reason/loop": 0,
+        "rollout/end_reason/noop": 0,
         "rollout/frames_write_failures": 0,  # every frames file written
         "rollout/invalid_starts": 0,  # every start played
         # both successes: no failure's keys
@@ -386,6 +387,7 @@ def test_a_step_logs_the_episodes_that_ended_since_the_last_its_batch_s_generati
         "rollout/end_reason/parse": 1,
         "rollout/end_reason/budget": 0,
         "rollout/end_reason/loop": 1,
+        "rollout/end_reason/noop": 0,
     }
     assert {key: value for key, value in logged[1].items() if key.startswith("rollout/repetition/")} == {
         "rollout/repetition/by_env/LiberoEnv/loop_episodes": 1,

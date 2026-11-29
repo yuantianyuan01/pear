@@ -13,6 +13,7 @@ class EndReason(str, Enum):
     PARSE = "parse"  # an answer without a usable action
     BUDGET = "budget"  # its response tokens ran out
     LOOP = "loop"  # a turn looped (loop_stop: a training episode ends at its first loop), a failure
+    NOOP = "noop"  # consecutive pure-zero actions reached noop_stop (training only), a failure
 
 
 @dataclass(eq=False)  # each episode is a run of its own: two are never the same by their contents

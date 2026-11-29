@@ -18,7 +18,7 @@ from pear.agent_loop.episode import EndReason, Episode
 from pear.agent_loop.protocol import InvalidAction
 from pear.agent_loop.repetition import loop_spans
 from pear.agent_loop.tool_parser import NoToolCall
-from pear.monitor.behavior import is_one_arm, move, top_word_density, turn_coords
+from pear.monitor.behavior import is_one_arm, move, top_token_density, top_word_density, turn_coords
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.sim.env import EpisodeLost, InvalidStart
 from pear.utils.file_utils import append_line
@@ -63,10 +63,10 @@ class PearAgentLoop(ToolAgentLoop):
     )
     # under loop_stop (pear/configs/base.yaml), the generated tokens of a turn's call at most, after each of which that
     # reached it the turn's tokens so far are checked for a loop. A continuation's prompt is the last one's with its
-    # tokens: its prefix cache hits up to its last full block (784 tokens of the Qwen3.8 replicas, the Gated DeltaNet's
+    # tokens: its prefix cache hits up to its last full block (784 tokens on linear-attention replicas, the recurrent
     # state kept at the block boundaries), so each costs a prefill of up to a block. A run (LOOP_RUN_TOKENS) is found at
     # the first check 64 tokens after its onset; at 1024 an episode ends 64 to 1088 tokens after its loop's onset, which
-    # without the stop ran a median 78.7k tokens, and a turn under 1024 tokens (the median libero_10 one) is one call
+    # without the stop ran a median 78.7k tokens, and a turn under 1024 tokens (a typical turn) is one call
     LOOP_CHECK_TOKENS = 1024
 
     def __init__(self, *args, **kwargs) -> None:
@@ -82,6 +82,9 @@ class PearAgentLoop(ToolAgentLoop):
         self.think_close_ids: list[int] | None = None
         # whether the episode ends at its first loop (run): loop_stop, a training trajectory's alone
         self.loop_stop: bool | None = None
+        # max consecutive pure-zero actions before ending a training episode as EndReason.NOOP (0: off)
+        self.noop_stop: int = 0
+        self._consec_noops: int = 0
         self.episode: Episode | None = None  # created when a run of the trajectory starts (run)
         self.end_reason: EndReason | None = None  # how the episode ended, once it has
         self.seen_state: dict[str, dict[str, float]] | None = None  # the robot's state the model's next turn reads
@@ -129,6 +132,8 @@ class PearAgentLoop(ToolAgentLoop):
         validation = bool(kwargs["validation"])
         # a training episode ends at its first loop under loop_stop; a validation's runs its loops out
         self.loop_stop = bool(self.config.loop_stop) and not validation
+        # a training episode ends after noop_stop consecutive pure-zero actions; validation ignores it
+        self.noop_stop = 0 if validation else int(self.config.get("noop_stop", 0))
 
         # each run of the trajectory is an episode of its own, from the row's env args (EpisodeDataset), which the
         # tool closes however the run ends; a run whose episode was lost (a stateful one) cannot go on: the
@@ -138,6 +143,7 @@ class PearAgentLoop(ToolAgentLoop):
         for restart in range(self.MAX_RESTARTS + 1):
             self.episode, self.end_reason = Episode(json.loads(kwargs["extra_info"]["env"])), None
             self.turns, self.turn_coords, self.loop_spans = [], [], []
+            self._consec_noops = 0
             # by turn, the video of the call its action made, of a family whose steps record one (EnvResult's
             # "video": mp4 bytes): the frames file's alone, never the conversation's, the call log's or the dump's
             self.turn_videos: dict[int, bytes] = {}
@@ -256,6 +262,9 @@ class PearAgentLoop(ToolAgentLoop):
             capped_turns = sum(turn["think_capped"] for turn in self.turns)
             loop_turns = sum(turn["loop_tokens"] > 0 for turn in self.turns)
             densities = [turn["top_word_density"] for turn in self.turns if turn["top_word_density"] is not None]
+            token_densities = [
+                turn["top_token_density"] for turn in self.turns if turn["top_token_density"] is not None
+            ]
             ProgressTracker.report_trajectory(
                 self.config.run_dir,
                 {
@@ -266,6 +275,7 @@ class PearAgentLoop(ToolAgentLoop):
                     "loop_turns": loop_turns,
                     "loop_tokens": sum(turn["loop_tokens"] for turn in self.turns),
                     "top_word_densities": densities,
+                    "top_token_densities": token_densities,
                 },
             )
 
@@ -508,6 +518,8 @@ class PearAgentLoop(ToolAgentLoop):
                 "loop_tokens": loop_tokens,  # 0: no loop
                 # the most frequent word's count per 1000 words of its thinking, None without a word of thinking
                 "top_word_density": top_word_density(text, self.tool_parser.THINK_END),
+                # the most frequent token ID's count per 1000 thinking tokens (catches non-word symbol collapses)
+                "top_token_density": top_token_density(token_ids, generated, self.think_end_id),
                 "action": None,
                 "parse_failure": None,
                 "outcome": None,
@@ -619,7 +631,7 @@ class PearAgentLoop(ToolAgentLoop):
         self.episode.update(result)
         self.seen_state = result["state"]
         self.turns[-1].update(outcome=result["outcome"], executed=result["executed"], native_actions=result["actions"])
-        # a family whose steps record their control steps' frames (galaxea_dojo's): None for a call without one (its
+        # a family whose steps record their control steps' frames: None for a call without one (its
         # first control step ended the episode, whose frame is the next scene's)
         if "video" in result and result["video"] is not None:
             if not isinstance(result["video"], bytes) or not result["video"]:
@@ -629,6 +641,13 @@ class PearAgentLoop(ToolAgentLoop):
         if self.episode.done:
             self.end_reason = EndReason.ENV
             return AgentState.TERMINATED
+
+        if self.noop_stop > 0:
+            is_pure_zero = all(value == 0 for part in action.values() for value in part.values())
+            self._consec_noops = self._consec_noops + 1 if is_pure_zero else 0
+            if self._consec_noops >= self.noop_stop:
+                self.end_reason = EndReason.NOOP
+                return AgentState.TERMINATED
 
         return await self._resume_generating(agent_data, {"role": "user", "content": content})
 

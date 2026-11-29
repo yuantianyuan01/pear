@@ -16,10 +16,12 @@ LOOP_MAX_PERIOD = 32
 LOOP_COVERAGE = 0.9
 # A turn loops too where LOOP_RUN_TOKENS of its generated tokens or more in a row each equal the token p before them,
 # for one period p of at most LOOP_RUN_MAX_PERIOD (a run: 64 such tokens are 65 " pinch" in a row), which a loop shows
-# right after its onset where the window needs about LOOP_WINDOW tokens of it. Of 311 looping LIBERO-Long episodes,
-# 96% of the first loops have period 1 (" pinch"), the rest 2 to 8, all in the thinking; in 34,814 turns without a loop
-# a run of 32 identical tokens or more came 29 times, each itself a short loop the window misses
+# right after its onset where the window needs about LOOP_WINDOW tokens of it. Short-period runs (period 1-2, e.g.
+# " pinch pinch ..." or "~+~+...") trigger at LOOP_SHORT_RUN_TOKENS so symbol-collapse bursts inside otherwise normal
+# turns are caught while natural period-3 lists ("0, 0, 0, ..." of 12 numbers = 33 tokens) stay clear.
 LOOP_RUN_TOKENS = 64
+LOOP_SHORT_RUN_TOKENS = 32
+LOOP_SHORT_RUN_MAX_PERIOD = 2
 LOOP_RUN_MAX_PERIOD = 8
 # a loop's ends: its first and its last LOOP_ONSET_RUN tokens in a row that each repeat the token a period before (a
 # span at LOOP_COVERAGE has such a run: one without it would repeat at most 3 tokens of every 4)
@@ -50,11 +52,12 @@ def loop_spans(token_ids: Sequence[int]) -> list[tuple[int, int]]:
 
     # the runs: each between a rise and a fall of the repeats, padded with a token that repeats none at each end
     for period in range(1, LOOP_RUN_MAX_PERIOD + 1):
+        threshold = LOOP_SHORT_RUN_TOKENS if period <= LOOP_SHORT_RUN_MAX_PERIOD else LOOP_RUN_TOKENS
         repeating = np.zeros(n + 2, dtype=np.int8)
         repeating[period + 1 : n + 1] = ids[period:] == ids[:-period]
         edges = np.flatnonzero(np.diff(repeating))
         starts, ends = edges[::2], edges[1::2]
-        long = ends - starts >= LOOP_RUN_TOKENS
+        long = ends - starts >= threshold
         spans += [(int(start), int(end)) for start, end in zip(starts[long], ends[long], strict=True)]
 
     # the stretches, of a turn of LOOP_WINDOW tokens or more

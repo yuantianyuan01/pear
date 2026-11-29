@@ -283,6 +283,7 @@ def test_a_dumped_episode_is_one_line_with_every_turn_s_text_action_state_outcom
             "think_capped": False,
             "loop_tokens": 0,
             "top_word_density": 250.0,  # the thinking's 4 words, none repeated
+            "top_token_density": 1000.0 * 3 / 18,  # 3 spaces in 18 characters
             "action": REACH,
             "parse_failure": None,
             "outcome": "reached",
@@ -300,6 +301,7 @@ def test_a_dumped_episode_is_one_line_with_every_turn_s_text_action_state_outcom
             "think_capped": False,
             "loop_tokens": 0,
             "top_word_density": 1000 / 3,
+            "top_token_density": 1000.0 * 3 / 18,  # 3 'e's / 3 'r's in 18 characters
             "action": GRASP,
             "parse_failure": None,
             "outcome": "done",

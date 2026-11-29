@@ -36,6 +36,7 @@ class EpisodeHarness:
         self.loop.tool = FakeTool(done_at)
         self.loop.episode = Episode({"suite": "libero_10", "task_id": 0, "trial_id": 0})
         self.loop.end_reason = None
+        self.loop.noop_stop = 0
         self.loop.turns = []
         self.loop._resume_generating = self.resume
         self.agent_data = types.SimpleNamespace(

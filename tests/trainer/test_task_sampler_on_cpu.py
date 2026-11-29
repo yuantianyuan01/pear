@@ -520,6 +520,8 @@ def test_the_task_sampler_s_rows_are_the_episode_files_with_their_tasks(monkeypa
                 "decay": 0.9,
                 "prior_strength": 2.0,
                 "seed": 0,
+                "pool_families": False,
+                "task_weight_power": 0.0,
             },
         }
     )
@@ -549,3 +551,42 @@ def test_the_task_sampler_s_rows_are_the_episode_files_with_their_tasks(monkeypa
     trainer.replay_buffer.record_group("libero_goal/task_0", _group(3))
     assert sampler.counts.sum() == pytest.approx(N)
     assert sampler.counts[sampler.task_index["Manipulate-v0/move"]] == pytest.approx((3, 5))
+
+
+def test_pool_families_treats_tasks_across_families_as_one_unified_pool_with_optional_sqrt_weighting():
+    # Two families: TableEnv has 2 solved tasks (9 rows each), ArmEnv has 1 small task (1 row) and 1 large task (16 rows)
+    pool = {
+        "solved_a": (TABLE, "SuiteA", 9),
+        "solved_b": (TABLE, "SuiteA", 9),
+        "small_arm": (ARM, "CatSmall", 1),
+        "large_arm": (ARM, "CatLarge", 16),
+    }
+    sampler = _sampler(pool, adapted_families=[ARM, TABLE], pool_families=True, task_weight_power=0.5)
+    # Initial base weights: sqrt(9)=3, sqrt(9)=3, sqrt(1)=1, sqrt(16)=4 -> total 11 (Table=6/11, Arm=5/11)
+    assert sampler.row_probabilities().sum() == pytest.approx(1.0)
+    m0 = sampler.metrics()
+    assert m0["task_sampling/TableEnv/family_share"] == pytest.approx(6 / 11)
+    assert m0["task_sampling/ArmEnv/family_share"] == pytest.approx(5 / 11)
+
+    # Mark TableEnv tasks solved (100% pass) and ArmEnv tasks mixed (50% pass) -> share shifts strongly to ArmEnv
+    for _ in range(15):
+        sampler.record_group("solved_a", _group(8))
+        sampler.record_group("solved_b", _group(8))
+        sampler.record_group("small_arm", _group(4))
+        sampler.record_group("large_arm", _group(4))
+    m1 = sampler.metrics()
+    assert m1["task_sampling/ArmEnv/family_share"] > 0.85
+    assert m1["task_sampling/TableEnv/family_share"] < 0.15
+    assert m1["task_sampling/ArmEnv/family_share"] + m1["task_sampling/TableEnv/family_share"] == pytest.approx(1.0)
+    # Within ArmEnv, large_arm (sqrt 16 = 4) gets ~4x the share of small_arm (sqrt 1 = 1), not 16x or 1x
+    shares = sampler.task_shares()
+    assert shares[sampler.task_index["large_arm"]] / shares[sampler.task_index["small_arm"]] == pytest.approx(4.0, rel=0.05)
+
+
+def test_pool_families_refuses_unadapted_families_and_bad_task_weight_power():
+    with pytest.raises(ValueError, match="pool_families=true requires every family"):
+        _sampler(adapted_families=[ARM], pool_families=True)
+    with pytest.raises(ValueError, match="task_weight_power"):
+        _sampler(task_weight_power=-0.1)
+    with pytest.raises(ValueError, match="task_weight_power"):
+        _sampler(task_weight_power=1.2)

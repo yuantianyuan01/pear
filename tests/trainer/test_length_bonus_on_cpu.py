@@ -28,13 +28,16 @@ class _PlainTrainer(PearColocateTrainer):
 
 
 def _trainer(
-    length_bonus: float, trainer_class: type[PearColocateTrainer] = PearColocateTrainer
+    length_bonus: float,
+    trainer_class: type[PearColocateTrainer] = PearColocateTrainer,
+    length_bonus_floor: int = 0,
 ) -> PearColocateTrainer:
     """PEAR's trainer as _compute_advantage reads its config: GRPO with its std normalization, n sessions a group."""
     trainer = object.__new__(trainer_class)
     trainer.config = OmegaConf.create(
         {
             "length_bonus": length_bonus,
+            "length_bonus_floor": length_bonus_floor,
             "repetition_penalty": 0.0,
             "algorithm": {
                 "adv_estimator": "grpo",
@@ -109,6 +112,29 @@ def test_a_group_s_successes_get_rewards_from_1_plus_to_1_minus_half_the_bonus_t
     # on the token the reward was on, the rm_scores as they were
     assert torch.equal(data.batch["token_level_scores"] != 0, data.batch["rm_scores"] != 0)
     assert data.batch["rm_scores"].sum().item() == 3.0
+
+
+def test_dead_zone_floor_leaves_concise_successes_at_1_and_only_penalizes_above_floor():
+    # all successes below floor: pure dead zone, zero compression pressure
+    data, keys = _batch({"a": [(1.0, 100), (1.0, 400), (0.0, 50), (0.0, 50)]})
+    metrics = {}
+    _trainer(0.2, length_bonus_floor=500)._shape_scores(data, keys, metrics)
+    assert _rewards(data, keys) == pytest.approx({"a_0_0": 1.0, "a_1_0": 1.0, "a_2_0": 0.0, "a_3_0": 0.0})
+    assert metrics["rollout/length_bonus/groups"] == 0
+
+    # two concise successes below floor tie at 1.0; only the bloated one above floor is penalized down to 1 - λ
+    data, keys = _batch({"a": [(1.0, 100), (1.0, 400), (1.0, 900), (0.0, 50)]})
+    metrics = {}
+    _trainer(0.2, length_bonus_floor=500)._shape_scores(data, keys, metrics)
+    assert _rewards(data, keys) == pytest.approx({"a_0_0": 1.0, "a_1_0": 1.0, "a_2_0": 0.8, "a_3_0": 0.0})
+    assert metrics == pytest.approx(
+        {
+            "rollout/length_bonus/mean": -0.2 / 3,
+            "rollout/length_bonus/min": -0.2,
+            "rollout/length_bonus/max": 0.0,
+            "rollout/length_bonus/groups": 1,
+        }
+    )
 
 
 def test_the_length_is_the_generated_tokens_without_the_observations():

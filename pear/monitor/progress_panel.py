@@ -167,7 +167,14 @@ class ProgressPanel:
                 "engine_metrics": asdict(snapshot),
                 "trainer": self._trainer(driver, now),
             }
-            write_text_atomically(self.numbers_path, json.dumps(numbers))
+            try:
+                write_text_atomically(self.numbers_path, json.dumps(numbers))
+            except OSError as exc:  # RapidFS may transiently lose .tmp on rename; retry on next refresh
+                print(
+                    f"{time.strftime(PanelView.CLOCK_FORMAT)} progress.json write failed: {exc!r}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     def _stats(self, now: float) -> dict[str, Any] | None:
         """The tracker's stats, found by the run's name at every refresh (a launch's tracker ends with it): None, the
