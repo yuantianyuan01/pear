@@ -90,6 +90,10 @@ class Server:
         """Returns how many processes the server has: it takes one call or one episode at a time on each."""
         return len(self.processes)
 
+    def node_id(self) -> str:
+        """Returns the Ray node id hosting this server, so ServerPool can balance keys across machines and GPUs."""
+        return ray.get_runtime_context().get_node_id()
+
     async def rollout(self, request: dict[str, Any]) -> bytes:
         """Returns an idle process's reply to a stateless env's ``request`` (a replay and one action) as the process
         pickled it."""
@@ -313,7 +317,11 @@ class ServerPool:
         # Affinity-keyed scheduling (used by acquire_for / release_for when the env sets process_affinity_key)
         self.max_per_key = env_class.max_processes_per_key(config)
         self.pool_cond = asyncio.Condition()
-        self.cold_servers: deque[ActorHandle] = deque()
+        self.server_order: dict[ActorHandle, int] = {server: idx for idx, server in enumerate(self.servers)}
+        self.server_nodes: dict[ActorHandle, str] = {}
+        self.cold_slots: dict[ActorHandle, int] = {server: 0 for server in self.servers}
+        self.in_use_count: dict[ActorHandle, int] = {server: 0 for server in self.servers}
+        self.key_counts: dict[str, dict[ActorHandle, int]] = {}
         self.warm_by_key: dict[str, deque[ActorHandle]] = {}
         self.warm_lru: deque[tuple[ActorHandle, str]] = deque()
         self.in_use_by_key: dict[str, int] = {}
@@ -349,14 +357,19 @@ class ServerPool:
     async def fill(self) -> None:
         """Puts each server in the free list once per process it has, which the server answers once it is up, the
         servers in turn."""
-        process_ns = await asyncio.gather(*(server.process_n.remote() for server in self.servers))
+        process_ns, node_ids = await asyncio.gather(
+            asyncio.gather(*(server.process_n.remote() for server in self.servers)),
+            asyncio.gather(*(server.node_id.remote() for server in self.servers)),
+        )
+        for server, process_n, node_id in zip(self.servers, process_ns, node_ids):
+            self.server_nodes[server] = node_id
+            self.cold_slots[server] = process_n
         # in turn, so that the calls spread over every server's GPU and machine: one server's processes first would
         # crowd a run that uses fewer than all of them onto a few GPUs, and one lost machine would take all its episodes
         for index in range(max(process_ns)):
             for server, process_n in zip(self.servers, process_ns):
                 if index < process_n:
                     self.free_servers.put_nowait(server)
-                    self.cold_servers.append(server)
 
     async def acquire(self) -> ActorHandle:
         """Takes a free server off the free list (waiting for one) and returns it."""
@@ -366,38 +379,95 @@ class ServerPool:
         """Puts ``server`` back in the free list (on the pool's event loop, like every change of the list)."""
         self.free_servers.put_nowait(server)
 
+    def _add_key_host(self, key: str, server: ActorHandle) -> None:
+        hosts = self.key_counts.setdefault(key, {})
+        hosts[server] = hosts.get(server, 0) + 1
+
+    def _remove_key_host(self, key: str, server: ActorHandle) -> None:
+        hosts = self.key_counts.get(key)
+        if not hosts or server not in hosts:
+            return
+        remaining = hosts[server] - 1
+        if remaining > 0:
+            hosts[server] = remaining
+        else:
+            del hosts[server]
+            if not hosts:
+                del self.key_counts[key]
+
+    def _pick_cold_server(self, key: str) -> ActorHandle | None:
+        """Picks a server with a cold slot using spread-first + least-loaded placement across GPUs and machines."""
+        candidates = [s for s, slots in self.cold_slots.items() if slots > 0]
+        if not candidates:
+            return None
+        key_hosts = self.key_counts.get(key, {})
+        node_key_load: dict[str, int] = {}
+        for host, count in key_hosts.items():
+            node = self.server_nodes[host]
+            node_key_load[node] = node_key_load.get(node, 0) + count
+        node_active_load: dict[str, int] = {}
+        for host, count in self.in_use_count.items():
+            node = self.server_nodes[host]
+            node_active_load[node] = node_active_load.get(node, 0) + count
+        return min(
+            candidates,
+            key=lambda s: (
+                key_hosts.get(s, 0),
+                node_key_load.get(self.server_nodes[s], 0),
+                self.in_use_count[s],
+                node_active_load.get(self.server_nodes[s], 0),
+                -self.cold_slots[s],
+                self.server_order[s],
+            ),
+        )
+
     async def acquire_for(self, key: str) -> ActorHandle:
-        """Acquires a server for affinity ``key``, preferring a server already holding a warm idle process of ``key``,
-        then a cold slot, then LRU-evicting an idle warm process of another key; caps concurrent in-use episodes per
-        key at ``max_per_key`` when set."""
+        """Acquires a server for affinity ``key``, preferring a server already holding a warm idle process of ``key``
+        (least active GPU first), then a cold slot placed spread-first across GPUs and machines, then LRU-evicting an
+        idle warm process of another key (preferring a server not already holding ``key``); caps concurrent in-use
+        episodes per key at ``max_per_key`` when set."""
         while True:
             evict: tuple[ActorHandle, str] | None = None
             async with self.pool_cond:
                 while True:
                     under_cap = self.max_per_key is None or self.in_use_by_key.get(key, 0) < self.max_per_key
-                    has_slot = bool(self.warm_by_key.get(key) or self.cold_servers or self.warm_lru)
+                    has_cold = any(slots > 0 for slots in self.cold_slots.values())
+                    has_slot = bool(self.warm_by_key.get(key) or has_cold or self.warm_lru)
                     if under_cap and has_slot:
                         break
                     await self.pool_cond.wait()
 
                 bucket = self.warm_by_key.get(key)
                 if bucket:
-                    server = bucket.popleft()
+                    server = min(bucket, key=lambda s: (self.in_use_count[s], self.server_order[s]))
+                    bucket.remove(server)
                     if not bucket:
                         del self.warm_by_key[key]
                     self.warm_lru.remove((server, key))
-                    self.in_use_by_key[key] = self.in_use_by_key.get(key, 0) + 1
-                    return server
-                if self.cold_servers:
-                    server = self.cold_servers.popleft()
+                    self.in_use_count[server] += 1
                     self.in_use_by_key[key] = self.in_use_by_key.get(key, 0) + 1
                     return server
 
-                server, old_key = self.warm_lru.popleft()
+                server = self._pick_cold_server(key)
+                if server is not None:
+                    self.cold_slots[server] -= 1
+                    self.in_use_count[server] += 1
+                    self._add_key_host(key, server)
+                    self.in_use_by_key[key] = self.in_use_by_key.get(key, 0) + 1
+                    return server
+
+                # LRU eviction: prefer the oldest idle warm process on a server that does not already hold ``key``
+                key_hosts = self.key_counts.get(key, {})
+                chosen = next((item for item in self.warm_lru if key_hosts.get(item[0], 0) == 0), self.warm_lru[0])
+                self.warm_lru.remove(chosen)
+                server, old_key = chosen
                 old_bucket = self.warm_by_key[old_key]
                 old_bucket.remove(server)
                 if not old_bucket:
                     del self.warm_by_key[old_key]
+                self._remove_key_host(old_key, server)
+                self._add_key_host(key, server)
+                self.in_use_count[server] += 1
                 self.in_use_by_key[key] = self.in_use_by_key.get(key, 0) + 1
                 evict = (server, old_key)
 
@@ -407,11 +477,13 @@ class ServerPool:
                 await server.evict_warm.remote(old_key)
                 return server
             except Exception:  # server died or restarting: drop slot and retry
-                await self.release_for(None, key, kept_warm=False)
+                await self.release_for(server, key, kept_warm=False, alive=False)
 
-    async def release_for(self, server: ActorHandle | None, key: str, kept_warm: bool = False) -> None:
+    async def release_for(
+        self, server: ActorHandle | None, key: str, kept_warm: bool = False, alive: bool = True
+    ) -> None:
         """Releases an episode of affinity ``key``; puts ``server`` back into ``warm_by_key[key]`` if ``kept_warm``,
-        into ``cold_servers`` if alive and cold, or drops the slot if ``server`` is None (dead)."""
+        into ``cold_slots`` if ``alive`` and cold, or drops the slot if ``not alive`` / ``server`` is None (dead)."""
         async with self.pool_cond:
             remaining = self.in_use_by_key[key] - 1
             if remaining > 0:
@@ -419,11 +491,14 @@ class ServerPool:
             else:
                 del self.in_use_by_key[key]
             if server is not None:
-                if kept_warm:
+                self.in_use_count[server] -= 1
+                if alive and kept_warm:
                     self.warm_by_key.setdefault(key, deque()).append(server)
                     self.warm_lru.append((server, key))
                 else:
-                    self.cold_servers.append(server)
+                    self._remove_key_host(key, server)
+                    if alive:
+                        self.cold_slots[server] += 1
             self.pool_cond.notify_all()
 
     @staticmethod

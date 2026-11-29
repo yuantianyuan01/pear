@@ -608,3 +608,51 @@ def test_affinity_pool_caps_concurrent_processes_per_key_reuses_warm_processes_a
     pids_bc = asyncio.run(run_evict())
     assert len(set(pids_bc)) == 4
     assert not (set(pids_bc) & set(pids_a))  # evicted warm "case_a" processes restarted with fresh PIDs
+
+
+def test_affinity_pool_spreads_same_key_across_distinct_servers_even_after_churn(servers):
+    servers.start(server_n=2, process_n=3, episodes_per_process=2, max_processes_per_key=2)
+
+    async def play():
+        # Open 2 parallel episodes of case_a -> must land on 2 distinct servers (1 per server)
+        a = await asyncio.gather(
+            servers.client.open("a0", {"affinity": "case_a"}),
+            servers.client.open("a1", {"affinity": "case_a"}),
+        )
+        assert len({servers.parent_pid(r["pid"]) for r in a}) == 2
+        # Close only a0 twice (churning one server) while keeping a1 open, then open 2 parallel episodes of case_b:
+        # spread-first must still put b0 and b1 on 2 distinct servers, not stack both on the server with more cold slots
+        await servers.client.close("a0")
+        b = await asyncio.gather(
+            servers.client.open("b0", {"affinity": "case_b"}),
+            servers.client.open("b1", {"affinity": "case_b"}),
+        )
+        assert len({servers.parent_pid(r["pid"]) for r in b}) == 2
+        await asyncio.gather(*(servers.client.close(u) for u in ("a1", "b0", "b1")))
+
+    asyncio.run(play())
+
+
+def test_server_pool_spread_first_balances_across_nodes_and_gpus():
+    from pear.sim.server import ServerPool
+
+    pool = object.__new__(ServerPool)
+    # 4 nodes x 2 GPUs = 8 servers
+    handles = [f"n{n}_g{g}" for n in range(4) for g in range(2)]
+    pool.server_order = {h: i for i, h in enumerate(handles)}
+    pool.server_nodes = {h: h.split("_")[0] for h in handles}
+    pool.cold_slots = {h: 4 for h in handles}
+    pool.in_use_count = {h: 0 for h in handles}
+    pool.key_counts = {}
+
+    picked = []
+    for _ in range(8):
+        s = pool._pick_cold_server("case_1")
+        pool.cold_slots[s] -= 1
+        pool.in_use_count[s] += 1
+        pool._add_key_host("case_1", s)
+        picked.append(s)
+    # 8 processes of case_1 land on all 8 distinct GPUs, round-robinning across the 4 nodes (first 4 hit 4 nodes)
+    assert len(set(picked)) == 8
+    assert len({pool.server_nodes[s] for s in picked[:4]}) == 4
+    assert [sum(1 for s in picked if pool.server_nodes[s] == f"n{n}") for n in range(4)] == [2, 2, 2, 2]

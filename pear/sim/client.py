@@ -113,10 +113,10 @@ class StatefulClient(BaseClient):
             try:
                 return self._result(await server.open.remote(uid, env_args))
             except ActorDiedError:  # gone for good: it stays out of the pool, and the open goes to another server
-                del self.server_by_uid[uid]
+                dead = self.server_by_uid.pop(uid)
                 self.key_by_uid.pop(uid, None)
                 if key is not None:
-                    await self.server_pool.release_for.remote(None, key, False)
+                    await self.server_pool.release_for.remote(dead, key, False, False)
             except ActorUnavailableError:  # Ray is starting it again: back in the pool, the open goes to another one
                 released = self.server_by_uid.pop(uid)
                 self.key_by_uid.pop(uid, None)
@@ -146,7 +146,7 @@ class StatefulClient(BaseClient):
             kept_warm = bool(await server.close.remote(uid))
         except ActorDiedError:  # gone for good: it stays out of the pool
             if key is not None:
-                await self.server_pool.release_for.remote(None, key, False)
+                await self.server_pool.release_for.remote(server, key, False, False)
             return
         except ActorUnavailableError:  # Ray is starting it again: back in the pool all the same
             pass
