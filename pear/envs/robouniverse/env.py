@@ -139,19 +139,18 @@ class RoboUniverseFrankaEnv(StatefulEnv):
 
     @classmethod
     def episodes_per_process(cls, config: dict[str, Any]) -> int:
-        # episodes one warm Kit process hosts for its case before restarting fresh (default 8: one GRPO group of 8)
+        # episodes one warm Kit process hosts for its case across groups before restarting fresh (default 8)
         return int(config["episodes_per_process"])
 
     @classmethod
     def max_processes_per_key(cls, config: dict[str, Any]) -> int:
-        # concurrent cold/warm processes per case across the pool (default 1: a group of 8 shares 1 warm Kit process)
+        # concurrent cold/warm processes per case across the pool (default 8: full 8-way parallel within a GRPO group)
         return int(config["processes_per_case"])
 
     @classmethod
     def session_cap(cls, config: dict[str, Any]) -> int:
-        # each physical process serves up to episodes_per_process queued episodes of its case (waiting before open holds
-        # zero GPU/KV resources); scales inflight groups so every physical simulator process stays utilized
-        return int(config["server_n"]) * int(config["processes_per_gpu"]) * int(config["episodes_per_process"])
+        # exact physical Kit process count across all simulator GPUs: matches 8-way parallel groups with zero queuing
+        return int(config["server_n"]) * int(config["processes_per_gpu"])
 
     @classmethod
     def max_concurrent_open_n(cls, config: dict[str, Any]) -> int:
@@ -220,7 +219,9 @@ class RoboUniverseFrankaEnv(StatefulEnv):
         gate = Path(os.environ["RU_RENDER_GATE"])
         if self.backend is not None:
             shutil.rmtree(self.work_dir / "run", ignore_errors=True)
-            gate.write_bytes(b"1")
+            # b"2" forces RU_RENDER_FLUSH extra captures on the first orchestrator.step() after reset(seed=0)
+            # so RTX clears temporal history from the previous episode and converges fresh render products
+            gate.write_bytes(b"2")
             try:
                 observation = self._call(lambda: self.backend.reset(seed=0))
             except Exception as exc:

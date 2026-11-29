@@ -65,14 +65,18 @@ if GATE:
         @functools.wraps(fn)  # keep the signature: generated tasks inspect what they call
         def wrapper(*args, **kwargs):
             with open(GATE, "rb") as f:
-                run = f.read(1) == b"1"
+                state = f.read(1)
+            run = state != b"0"
             counts[0 if run else 1] += 1
             with open(GATE + ".counts", "w") as f:
                 f.write(f"{counts[0]} {counts[1]}\n")
             if not run:
                 skipped[0] = True
                 return None
-            if flush and skipped[0]:
+            if flush and (skipped[0] or state == b"2"):
+                if state == b"2":
+                    with open(GATE, "wb") as f:
+                        f.write(b"1")
                 for _ in range(FLUSH):
                     fn(*args, **kwargs)
                 skipped[0] = False

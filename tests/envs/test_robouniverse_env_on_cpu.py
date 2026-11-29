@@ -473,7 +473,7 @@ def test_a_process_reuses_a_warm_case_and_scales_sessions_by_its_tool_config():
     assert RoboUniverseFrankaEnv.episodes_per_process(config) == 4
     assert RoboUniverseFrankaEnv.max_processes_per_key(config) == 2
     assert RoboUniverseFrankaEnv.max_concurrent_open_n(config) == 1
-    assert RoboUniverseFrankaEnv.session_cap(config) == 256
+    assert RoboUniverseFrankaEnv.session_cap(config) == 64
 
 
 def test_close_episode_and_open_reuses_the_warm_backend_without_rebuilding(suite):

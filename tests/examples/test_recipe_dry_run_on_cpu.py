@@ -61,8 +61,8 @@ TRAINING_SIZES = {
     "run_stage3.h100": (64, 32, 128),
     "run_mix.gb300": (128, 64, 256),
     "run_mix.h100": (128, 64, 256),
-    "run_mix_robouniverse.gb300": (128, 64, 256),
-    "run_mix_robouniverse.h100": (128, 64, 256),
+    "run_mix_robouniverse.gb300": (64, 32, 128),
+    "run_mix_robouniverse.h100": (64, 32, 128),
 }
 EVALUATION_SIZES = {"gb300": (64, 64, 256), "h100": (64, 64, 256)}
 STAGE_1 = "examples/models/qwen3_8_27b_pear/train/run_stage1.sh"

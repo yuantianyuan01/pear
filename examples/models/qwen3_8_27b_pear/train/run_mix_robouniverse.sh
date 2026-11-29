@@ -56,11 +56,17 @@ NOOP_STOP=${NOOP_STOP:-3}
 SAVE_FRAMES=${SAVE_FRAMES:-true}
 # true: the vision tower keeps its weights (actor.freeze_vision_tower)
 FREEZE_VISION=${FREEZE_VISION:-true}
-# simulator sizing overrides; unset: the tool config's own defaults (16 procs/GPU, 1 open/server, 8 eps/proc, 1 proc/case)
+# simulator sizing overrides; unset: the tool config's own defaults (20 procs/GPU, 1 open/server, 8 eps/proc, 8 procs/case)
 ROBOUNIVERSE_PROCESSES_PER_GPU=${ROBOUNIVERSE_PROCESSES_PER_GPU:-}
 ROBOUNIVERSE_OPENS_PER_SERVER=${ROBOUNIVERSE_OPENS_PER_SERVER:-}
 ROBOUNIVERSE_EPISODES_PER_PROCESS=${ROBOUNIVERSE_EPISODES_PER_PROCESS:-}
 ROBOUNIVERSE_PROCESSES_PER_CASE=${ROBOUNIVERSE_PROCESSES_PER_CASE:-}
+# rotating warm working-set window for RoboUniverse (keeps W active cases warm across groups for K uses each, so all
+# N trajectories of a group run in parallel like LIBERO while amortizing cold Kit opens by ~K x); empty size derives
+# max(1, total_procs / N - SIM_NNODES) to leave cold buffer headroom for zero-wait rotation
+ROBOUNIVERSE_WARM_WINDOW_SIZE=${ROBOUNIVERSE_WARM_WINDOW_SIZE:-}
+ROBOUNIVERSE_WARM_WINDOW_USES=${ROBOUNIVERSE_WARM_WINDOW_USES:-8}
+ROBOUNIVERSE_WARM_WINDOW_MAX_FAILS=${ROBOUNIVERSE_WARM_WINDOW_MAX_FAILS:-2}
 # the GPUs of a simulator machine, a server each; unset: those of a GPU machine (the model file's GPUS_PER_NODE)
 SIM_GPUS_PER_NODE=${SIM_GPUS_PER_NODE:-}
 # upper bounds: a run ends when you stop it
@@ -73,8 +79,8 @@ N=${N:-8}
 # token budgets, both families' episodes; vLLM's max_model_len is their sum, at most the model's context
 MAX_PROMPT=${MAX_PROMPT:-4096}
 MAX_RESPONSE=${MAX_RESPONSE:-160000}
-# sessions a replica keeps generating at this budget
-SESSIONS_PER_REPLICA=${SESSIONS_PER_REPLICA:-64}
+# sessions a replica keeps generating at this budget (both families run 8-way parallel per group)
+SESSIONS_PER_REPLICA=${SESSIONS_PER_REPLICA:-32}
 # add "wandb" or "swanlab" as needed
 LOGGER=${LOGGER:-'["console","file","tensorboard"]'}
 # ---- end user-adjustable ----
@@ -119,6 +125,13 @@ case "$FREEZE_VISION" in
 esac
 # the run's RoboUniverse servers, a GPU of a simulator machine each
 ROBOUNIVERSE_SERVER_N=$((SIM_NNODES * ${SIM_GPUS_PER_NODE:-$GPUS_PER_NODE}))
+if [ -z "$ROBOUNIVERSE_WARM_WINDOW_SIZE" ]; then
+  _ru_total_procs=$((ROBOUNIVERSE_SERVER_N * ${ROBOUNIVERSE_PROCESSES_PER_GPU:-20}))
+  ROBOUNIVERSE_WARM_WINDOW_SIZE=$((_ru_total_procs / N - SIM_NNODES))
+  if [ "$ROBOUNIVERSE_WARM_WINDOW_SIZE" -lt 1 ]; then
+    ROBOUNIVERSE_WARM_WINDOW_SIZE=1
+  fi
+fi
 # each family listed once: unified cross-family TaskSampler (pool_families=true, task_weight_power=0.5) weights tasks
 # directly by sqrt(task_rows) and adapts them by posterior P(mixed), with no hardcoded family ratio
 EPISODES="$LIBERO_EPISODES,$ROBOUNIVERSE_EPISODES"
@@ -181,6 +194,7 @@ TRAINER_ARGS=(
   task_sampling.task_weight_power=0.5
   task_sampling.epsilon=0.15
   "task_sampling.env_classes=[pear.envs.libero.env.StatefulLiberoEnv,pear.envs.robouniverse.env.RoboUniverseFrankaEnv]"
+  "task_sampling.warm_windows=[{env_class: pear.envs.robouniverse.env.RoboUniverseFrankaEnv, size: $ROBOUNIVERSE_WARM_WINDOW_SIZE, uses: $ROBOUNIVERSE_WARM_WINDOW_USES, max_consec_fails: $ROBOUNIVERSE_WARM_WINDOW_MAX_FAILS, retire_on_all_pass: true}]"
   trainer.total_training_steps="$STEPS"
   trainer.total_epochs="$EPOCHS"
   trainer.logger="$LOGGER"
