@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 26516f917fd43ae503792741b2b9d814cd528670 Mon Sep 17 00:00:00 2001
 From: pear <pear@localhost>
 Date: Mon, 17 Sep 2001 00:00:00 +0000
-Subject: [PATCH] [ckpt] feat: an HSDP checkpoint resumes with another number
- of replicas, its files named by the saved world size
+Subject: [PATCH] feat: an HSDP checkpoint resumes with another number of
+ replicas, its files named by the saved world size
 
 FSDPCheckpointManager named the files it loads by this run's world size and refused a checkpoint of another one, so a
 resume on more trainer machines took a script that linked the files under the new names and rewrote
@@ -254,7 +254,7 @@ index 0ff1131f8d251408835924310330bde50726180a..aac44fdd8b499021bb83020475bfd6f1
 -    _manager(8)._require_saved_world_size(str(tmp_path))
 +    assert _manager(8)._saved_world_size(str(tmp_path)) == 8
 diff --git a/verl/utils/checkpoint/fsdp_checkpoint_manager.py b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
-index bc0a112c20df7f51a7a87b5a09476623b9046094..e29ffccc4d29188ea5a5dcdd38a938200c9f1508 100644
+index 49d44865f05f0beb3b559ee75495fe5e3bea3f48..6da959fd963db4e820b33b939b9ce2e9547359f3 100644
 --- a/verl/utils/checkpoint/fsdp_checkpoint_manager.py
 +++ b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
 @@ -49,10 +49,13 @@ class FSDPConfig:
@@ -338,10 +338,10 @@ index bc0a112c20df7f51a7a87b5a09476623b9046094..e29ffccc4d29188ea5a5dcdd38a93820
              return
 -        self._require_saved_world_size(local_path)
 +        saved_world_size = self._saved_world_size(local_path)
-         self.register_existing_checkpoints(local_path)
  
          # check if the checkpoint_load_contents is valid
-@@ -229,7 +258,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+         if self.should_load_model:
+@@ -228,7 +257,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
          shard_rank = self._shard_file_rank()
          with get_fsdp_state_ctx(self.model, StateDictType.SHARDED_STATE_DICT, state_dict_cfg, optim_cfg):
              if self.should_load_model:
@@ -352,7 +352,7 @@ index bc0a112c20df7f51a7a87b5a09476623b9046094..e29ffccc4d29188ea5a5dcdd38a93820
                  local_model_path = copy_to_local(remote_model_path)
                  model_state_dict = torch.load(local_model_path, weights_only=False)
                  if self.is_lora_only_state_dict(model_state_dict):
-@@ -249,7 +280,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+@@ -248,7 +279,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                      log_with_rank(f"Loaded model from {remote_model_path}", rank=self.rank, logger=logger)
  
              if self.should_load_optimizer:
@@ -363,7 +363,7 @@ index bc0a112c20df7f51a7a87b5a09476623b9046094..e29ffccc4d29188ea5a5dcdd38a93820
                  local_optim_path = copy_to_local(remote_optim_path)
                  optimizer_state_dict = torch.load(local_optim_path, weights_only=False)
                  optimizer_state_dict = self._backfill_optimizer_state(self._on_current_mesh(optimizer_state_dict))
-@@ -257,11 +290,27 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+@@ -256,11 +289,27 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                  log_with_rank(f"Loaded optimizer from {remote_optim_path}", rank=self.rank, logger=logger)
  
          if self.should_load_extra:
@@ -392,7 +392,7 @@ index bc0a112c20df7f51a7a87b5a09476623b9046094..e29ffccc4d29188ea5a5dcdd38a93820
              # recover random state
              if "rng" in extra_state_dict:
                  # 'rng' may not exist for backward compatibility
-@@ -293,13 +342,20 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+@@ -292,13 +341,20 @@ class FSDPCheckpointManager(BaseCheckpointManager):
          dim 0) a checkpoint saved with another number of replicas holds the same shards along the shard dim (the files
          are picked by _shard_file_rank), but its DTensors carry the mesh they were saved on, which load_state_dict
          refuses to copy from; each such DTensor keeps its local shard and takes this run's mesh."""
@@ -415,7 +415,7 @@ index bc0a112c20df7f51a7a87b5a09476623b9046094..e29ffccc4d29188ea5a5dcdd38a93820
  
      def _shard_file_rank(self) -> int:
          """The rank whose model and optimizer files hold this rank's shards."""
-@@ -452,9 +508,11 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+@@ -453,9 +509,11 @@ class FSDPCheckpointManager(BaseCheckpointManager):
  
              # Also save runtime FSDP config
              fsdp_config_path = os.path.join(local_path, "fsdp_config.json")

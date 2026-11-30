@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 68dd704c52f542d656ef54c9f08edb1b6c5d37ae Mon Sep 17 00:00:00 2001
 From: pear <pear@localhost>
 Date: Mon, 17 Sep 2001 00:00:00 +0000
-Subject: [PATCH] [trainer, ckpt] feat: keep_ckpt_every, every N-th step's
- checkpoint kept for good outside the rotation
+Subject: [PATCH] feat: keep_ckpt_every, every N-th step's checkpoint kept for
+ good outside the rotation
 
 The saves rotate the max_ckpt_to_keep latest checkpoints, so a run kept none older to roll back to. With
 trainer.keep_ckpt_every N, a saved step that N divides keeps its checkpoint for good
@@ -21,14 +21,14 @@ changes.
 ---
  ...heckpoint_retention_after_resume_on_cpu.py | 206 ++++++++++++++++--
  verl/trainer/ppo/v1/trainer_base.py           |  32 ++-
- verl/utils/checkpoint/checkpoint_manager.py   |  32 ++-
+ verl/utils/checkpoint/checkpoint_manager.py   |  33 ++-
  .../checkpoint/fsdp_checkpoint_manager.py     |  23 +-
  verl/workers/engine/fsdp/transformer_impl.py  |  25 ++-
  verl/workers/engine_workers.py                |  18 +-
- 6 files changed, 295 insertions(+), 41 deletions(-)
+ 6 files changed, 296 insertions(+), 41 deletions(-)
 
 diff --git a/tests/trainer/ppo/v1/test_checkpoint_retention_after_resume_on_cpu.py b/tests/trainer/ppo/v1/test_checkpoint_retention_after_resume_on_cpu.py
-index 302164454c90786838e84e51ee1d788390c25ccd..8bbeae84d91c80d91c10b6c6fe59e37ebfc0900e 100644
+index 1167d0e..5cc2ee2 100644
 --- a/tests/trainer/ppo/v1/test_checkpoint_retention_after_resume_on_cpu.py
 +++ b/tests/trainer/ppo/v1/test_checkpoint_retention_after_resume_on_cpu.py
 @@ -1,6 +1,7 @@
@@ -39,7 +39,7 @@ index 302164454c90786838e84e51ee1d788390c25ccd..8bbeae84d91c80d91c10b6c6fe59e37e
  
  import pytest
  from omegaconf import OmegaConf
-@@ -52,6 +53,29 @@ class SavingTrainer(PPOTrainer):
+@@ -58,6 +59,29 @@ class SavingTrainer(PPOTrainer):
          return
  
  
@@ -69,7 +69,7 @@ index 302164454c90786838e84e51ee1d788390c25ccd..8bbeae84d91c80d91c10b6c6fe59e37e
  def test_pruned_step_folders_go_before_the_transfer_queue_snapshot(tmp_path, make_step, monkeypatch):
      # saving step 6 with max_actor_ckpt_to_keep=2 prunes step 4's actor: step 4's folder (its data.pt and its snapshot)
      # must be gone when step 6's snapshot is written, so that two old snapshots never sit next to the new one
-@@ -59,7 +83,7 @@ def test_pruned_step_folders_go_before_the_transfer_queue_snapshot(tmp_path, mak
+@@ -65,7 +89,7 @@ def test_pruned_step_folders_go_before_the_transfer_queue_snapshot(tmp_path, mak
      make_step(5)
      folders_at_snapshot = []
  
@@ -78,7 +78,7 @@ index 302164454c90786838e84e51ee1d788390c25ccd..8bbeae84d91c80d91c10b6c6fe59e37e
          os.makedirs(local_path)
          shutil.rmtree(os.path.join(tmp_path, "global_step_4", "actor"))
  
-@@ -68,21 +92,8 @@ def test_pruned_step_folders_go_before_the_transfer_queue_snapshot(tmp_path, mak
+@@ -74,21 +98,8 @@ def test_pruned_step_folders_go_before_the_transfer_queue_snapshot(tmp_path, mak
          "save_checkpoint",
          lambda path, metadata: folders_at_snapshot.append(sorted(os.listdir(tmp_path))),
      )
@@ -101,7 +101,7 @@ index 302164454c90786838e84e51ee1d788390c25ccd..8bbeae84d91c80d91c10b6c6fe59e37e
  
      assert folders_at_snapshot == [["global_step_5", "global_step_6"]]
  
-@@ -94,3 +105,168 @@ def test_pruned_step_folders_are_removed_but_live_ones_kept(tmp_path, make_step)
+@@ -100,3 +111,168 @@ def test_pruned_step_folders_are_removed_but_live_ones_kept(tmp_path, make_step)
      make_step(6)
      PPOTrainer._remove_pruned_step_folders(str(tmp_path), 6)
      assert sorted(os.listdir(tmp_path)) == ["global_step_5", "global_step_6"]
@@ -162,7 +162,7 @@ index 302164454c90786838e84e51ee1d788390c25ccd..8bbeae84d91c80d91c10b6c6fe59e37e
 +    for step in (10, 20, 24, 25):
 +        make_step(step)
 +
-+    manager.register_existing_checkpoints(os.path.join(tmp_path, "global_step_25", "actor"), keep_ckpt_every=10)
++    manager.register_existing_checkpoints(os.path.join(tmp_path, "global_step_26", "actor"), keep_ckpt_every=10)
 +    assert manager.previous_saved_paths == [os.path.join(tmp_path, f"global_step_{s}", "actor") for s in (24, 25)]
 +
 +    for step in range(26, 32):
@@ -174,7 +174,7 @@ index 302164454c90786838e84e51ee1d788390c25ccd..8bbeae84d91c80d91c10b6c6fe59e37e
 +    for step in (10, 18, 19, 20):
 +        make_step(step)
 +
-+    manager.register_existing_checkpoints(os.path.join(tmp_path, "global_step_20", "actor"), keep_ckpt_every=10)
++    manager.register_existing_checkpoints(os.path.join(tmp_path, "global_step_21", "actor"), keep_ckpt_every=10)
 +    assert manager.previous_saved_paths == [os.path.join(tmp_path, f"global_step_{s}", "actor") for s in (18, 19)]
 +
 +    assert save(manager, tmp_path, 21, keep_ckpt_every=10) == [10, 19, 20]
@@ -185,7 +185,7 @@ index 302164454c90786838e84e51ee1d788390c25ccd..8bbeae84d91c80d91c10b6c6fe59e37e
 +    for step in (10, 20, 24, 25):
 +        make_step(step)
 +
-+    manager.register_existing_checkpoints(os.path.join(tmp_path, "global_step_25", "actor"))
++    manager.register_existing_checkpoints(os.path.join(tmp_path, "global_step_26", "actor"))
 +    assert manager.previous_saved_paths == [
 +        os.path.join(tmp_path, f"global_step_{s}", "actor") for s in (10, 20, 24, 25)
 +    ]
@@ -271,7 +271,7 @@ index 302164454c90786838e84e51ee1d788390c25ccd..8bbeae84d91c80d91c10b6c6fe59e37e
 +    with pytest.raises(ValueError, match=f"trainer.keep_ckpt_every={keep_ckpt_every}: a number of steps above 0"):
 +        SavingTrainer(OmegaConf.create({"trainer": {"keep_ckpt_every": keep_ckpt_every}}))
 diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
-index a73265336af2b3f9e23597e39319d344f056c80d..ec6dbef4bbb066d56ac6f6c6721c9dc5a7032775 100644
+index 3ce4023..c5275a1 100644
 --- a/verl/trainer/ppo/v1/trainer_base.py
 +++ b/verl/trainer/ppo/v1/trainer_base.py
 @@ -135,6 +135,10 @@ class PPOTrainer(ABC):
@@ -359,10 +359,10 @@ index a73265336af2b3f9e23597e39319d344f056c80d..ec6dbef4bbb066d56ac6f6c6721c9dc5
              trainer=self, global_step=self.global_steps, checkpoint_dir=local_global_step_folder, async_save=False
          )
 diff --git a/verl/utils/checkpoint/checkpoint_manager.py b/verl/utils/checkpoint/checkpoint_manager.py
-index bb3266173ea11e1e5498ef6dfed249abf52e6ca7..3754f4b061feffbbbbe9218f74a4be7303b17a6b 100644
+index 1a5ba38..ddc3f25 100644
 --- a/verl/utils/checkpoint/checkpoint_manager.py
 +++ b/verl/utils/checkpoint/checkpoint_manager.py
-@@ -148,9 +148,16 @@ class BaseCheckpointManager:
+@@ -148,9 +148,17 @@ class BaseCheckpointManager:
      ):
          raise NotImplementedError
  
@@ -375,24 +375,25 @@ index bb3266173ea11e1e5498ef6dfed249abf52e6ca7..3754f4b061feffbbbbe9218f74a4be73
 +        return keep_ckpt_every is not None and global_step % keep_ckpt_every == 0
 +
 +    def register_existing_checkpoints(self, local_path: str, keep_ckpt_every: int | None = None) -> None:
-         """On resume: track the checkpoints an earlier process saved, so the next save applies max_ckpt_to_keep to
--        them too."""
-+        them too; the kept ones (is_kept_checkpoint) stay untracked."""
+         """Before a process's first save to local_path: track the checkpoints an earlier process saved before it in
+-        the same directory, so that this save applies max_ckpt_to_keep to them too."""
++        the same directory, so that this save applies max_ckpt_to_keep to them too; the kept ones
++        (is_kept_checkpoint) stay untracked."""
          step_dir, name = os.path.split(os.path.normpath(local_path))  # <root>/global_step_<k>/<name>
          root, step_name = os.path.split(step_dir)
-         if not step_name.startswith("global_step_"):
-@@ -162,7 +169,9 @@ class BaseCheckpointManager:
+         if not step_name.startswith("global_step_") or not os.path.isdir(root):
+@@ -162,7 +170,9 @@ class BaseCheckpointManager:
              if d.startswith("global_step_") and os.path.isdir(os.path.join(root, d, name))
          ]
          self.previous_saved_paths = [
--            os.path.join(root, f"global_step_{s}", name) for s in sorted(steps) if s <= loaded_step
+-            os.path.join(root, f"global_step_{s}", name) for s in sorted(steps) if s < saving_step
 +            os.path.join(root, f"global_step_{s}", name)
 +            for s in sorted(steps)
-+            if s <= loaded_step and not self.is_kept_checkpoint(s, keep_ckpt_every)
++            if s < saving_step and not self.is_kept_checkpoint(s, keep_ckpt_every)
          ]
  
      @staticmethod
-@@ -180,14 +189,21 @@ class BaseCheckpointManager:
+@@ -180,14 +190,21 @@ class BaseCheckpointManager:
                  continue
              shutil.rmtree(abs_path, ignore_errors=True)
  
@@ -415,7 +416,7 @@ index bb3266173ea11e1e5498ef6dfed249abf52e6ca7..3754f4b061feffbbbbe9218f74a4be73
          if not (max_ckpt_to_keep and isinstance(max_ckpt_to_keep, int) and max_ckpt_to_keep > 1):
              return
          if len(self.previous_saved_paths) >= max_ckpt_to_keep:
-@@ -195,13 +211,19 @@ class BaseCheckpointManager:
+@@ -195,13 +212,19 @@ class BaseCheckpointManager:
              self.remove_previous_save_local_path(self.previous_saved_paths[:keep_start])
              self.previous_saved_paths = self.previous_saved_paths[keep_start:]
  
@@ -437,7 +438,7 @@ index bb3266173ea11e1e5498ef6dfed249abf52e6ca7..3754f4b061feffbbbbe9218f74a4be73
          if not (max_ckpt_to_keep and isinstance(max_ckpt_to_keep, int) and max_ckpt_to_keep > 0):
              return
 diff --git a/verl/utils/checkpoint/fsdp_checkpoint_manager.py b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
-index e55626a9deff8dc17333d3105e67191657e3fc22..efbb83c2e7a83a49b35fa823c2b331094383b545 100644
+index d8ef99e..8f17ac9 100644
 --- a/verl/utils/checkpoint/fsdp_checkpoint_manager.py
 +++ b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
 @@ -221,7 +221,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
@@ -451,7 +452,7 @@ index e55626a9deff8dc17333d3105e67191657e3fc22..efbb83c2e7a83a49b35fa823c2b33109
          """
          Load an FSDP checkpoint for this rank.
  
-@@ -236,11 +238,13 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+@@ -236,6 +238,8 @@ class FSDPCheckpointManager(BaseCheckpointManager):
              local_path: Directory with per-rank checkpoint files.
              hdfs_path: Unused (for API compatibility).
              del_local_after_load: Remove local files after loading.
@@ -460,13 +461,7 @@ index e55626a9deff8dc17333d3105e67191657e3fc22..efbb83c2e7a83a49b35fa823c2b33109
          """
          if local_path is None:
              return
-         saved_world_size = self._saved_world_size(local_path)
--        self.register_existing_checkpoints(local_path)
-+        self.register_existing_checkpoints(local_path, keep_ckpt_every)
- 
-         # check if the checkpoint_load_contents is valid
-         if self.should_load_model:
-@@ -433,7 +437,14 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+@@ -432,7 +436,14 @@ class FSDPCheckpointManager(BaseCheckpointManager):
          mesh = param.device_mesh
          return int(mesh.mesh[0, mesh.get_local_rank(1)])
  
@@ -482,7 +477,7 @@ index e55626a9deff8dc17333d3105e67191657e3fc22..efbb83c2e7a83a49b35fa823c2b33109
          """
          Save an FSDP checkpoint for this rank.
  
-@@ -450,6 +461,8 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+@@ -449,6 +460,8 @@ class FSDPCheckpointManager(BaseCheckpointManager):
              hdfs_path: Unused (for API compatibility).
              global_step: Current training step (used for bookkeeping).
              max_ckpt_to_keep: Number of recent checkpoints to retain.
@@ -491,16 +486,18 @@ index e55626a9deff8dc17333d3105e67191657e3fc22..efbb83c2e7a83a49b35fa823c2b33109
          """
          if local_path is None:
              return
-@@ -458,7 +471,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
-         self.previous_global_step = global_step
+@@ -458,8 +471,8 @@ class FSDPCheckpointManager(BaseCheckpointManager):
  
          if self.rank == 0:
+             if not self.previous_saved_paths:  # this process's first save
+-                self.register_existing_checkpoints(local_path)
 -            self.ensure_checkpoint_capacity(max_ckpt_to_keep)
++                self.register_existing_checkpoints(local_path, keep_ckpt_every)
 +            self.ensure_checkpoint_capacity(max_ckpt_to_keep, global_step, keep_ckpt_every)
  
          local_path = local_mkdir_safe(local_path)
          torch.distributed.barrier()
-@@ -641,7 +654,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+@@ -642,7 +655,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
              torch.distributed.barrier()
  
          if self.rank == 0:
@@ -510,7 +507,7 @@ index e55626a9deff8dc17333d3105e67191657e3fc22..efbb83c2e7a83a49b35fa823c2b33109
  
  def remesh_state_dict(state_dict, mesh):
 diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
-index 4a57ac49b9e83d0e1be3c72aa5104a9091f6b77a..3f1f38a7dcb1857ae11f3f0490358f8cbe935996 100644
+index 4a57ac4..3f1f38a 100644
 --- a/verl/workers/engine/fsdp/transformer_impl.py
 +++ b/verl/workers/engine/fsdp/transformer_impl.py
 @@ -994,10 +994,12 @@ class FSDPEngine(BaseEngine):
@@ -572,7 +569,7 @@ index 4a57ac49b9e83d0e1be3c72aa5104a9091f6b77a..3f1f38a7dcb1857ae11f3f0490358f8c
          if configured_lrs is not None:
              # the configured learning rates win over the checkpoint's; the restored schedule keeps its position
 diff --git a/verl/workers/engine_workers.py b/verl/workers/engine_workers.py
-index 8ba509c29bd3b86c3afd8e6554ab9e52f7cfc444..685232464d6489bf04064e97c908485a978c270f 100644
+index 8ba509c..6852324 100644
 --- a/verl/workers/engine_workers.py
 +++ b/verl/workers/engine_workers.py
 @@ -442,12 +442,14 @@ class TrainingWorker(Worker, DistProfilerExtension):
@@ -613,3 +610,6 @@ index 8ba509c29bd3b86c3afd8e6554ab9e52f7cfc444..685232464d6489bf04064e97c908485a
  
      @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
      async def update_weights(self, global_steps: int = None, mode: str = "auto"):
+-- 
+2.34.1
+
