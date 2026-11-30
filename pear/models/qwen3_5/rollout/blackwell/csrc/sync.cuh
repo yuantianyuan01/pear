@@ -12,7 +12,10 @@ namespace {
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 
 // let the next kernel, a programmatic dependent, launch
-__device__ __forceinline__ void pdl_launch_next() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+// Disabled on B200 (sm_100): calling griddepcontrol.launch_dependents before NVLink spin-wait loops in full-GPU
+// co-resident kernels (ar_norm, vision_ar) lets subsequent PDL-enabled kernels (stream_gemm, verify_sampler) grab SMs
+// and deadlock in griddepcontrol.wait while the remaining spin-wait CTAs cannot be scheduled.
+__device__ __forceinline__ void pdl_launch_next() {}
 
 __device__ __forceinline__ uint32_t ld_acquire_sys(const uint32_t* p) {
   uint32_t v;
