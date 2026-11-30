@@ -75,7 +75,11 @@ def test_every_process_runs_the_robouni_python_with_a_directory_of_its_own_and_t
     assert variables["OMNI_KIT_USER_CACHE"] == str(process_dir / "kit_cache")  # its own portable root
     assert variables["RU_RENDER_GATE"] == str(process_dir / "render_gate") and variables["RU_RENDER_FLUSH"] == "2"
     assert (variables["OMNI_KIT_ACCEPT_EULA"], variables["OMNI_KIT_ALLOW_ROOT"]) == ("YES", "1")
-    assert (variables["PXR_WORK_THREAD_LIMIT"], variables["OMP_NUM_THREADS"]) == ("8", "4")
+    assert (variables["PXR_WORK_THREAD_LIMIT"], variables["OMP_NUM_THREADS"], variables["RU_KIT_THREADS"]) == (
+        "4",
+        "4",
+        "4",
+    )
     assert variables["OPENBLAS_CORETYPE"] in ("Prescott", "ARMV8")  # as SimulatorProcess pins it
 
 

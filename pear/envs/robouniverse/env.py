@@ -227,6 +227,10 @@ class RoboUniverseFrankaEnv(StatefulEnv):
             except Exception as exc:
                 traceback.print_exc()
                 raise EpisodeLost(f"{self.case}: its backend did not reset: {exc!r}") from exc
+            # some tasks respawn their Kit worker subprocess inside reset(seed=0); refresh child PIDs for _call()
+            self.children = {
+                pid: start for pid, (parent, _, start) in self._process_table().items() if parent == os.getpid()
+            }
             self.controller = MotionController(self.backend, self.spec, observation, self.max_steps, gate)
             return self._result(None, None)
 

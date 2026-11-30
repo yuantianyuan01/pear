@@ -56,7 +56,7 @@ NOOP_STOP=${NOOP_STOP:-3}
 SAVE_FRAMES=${SAVE_FRAMES:-true}
 # true: the vision tower keeps its weights (actor.freeze_vision_tower)
 FREEZE_VISION=${FREEZE_VISION:-true}
-# simulator sizing overrides; unset: the tool config's own defaults (20 procs/GPU, 1 open/server, 8 eps/proc, 8 procs/case)
+# simulator sizing overrides; unset: the tool config's own defaults (6 procs/GPU, 1 open/server, 8 eps/proc, 8 procs/case)
 ROBOUNIVERSE_PROCESSES_PER_GPU=${ROBOUNIVERSE_PROCESSES_PER_GPU:-}
 ROBOUNIVERSE_OPENS_PER_SERVER=${ROBOUNIVERSE_OPENS_PER_SERVER:-}
 ROBOUNIVERSE_EPISODES_PER_PROCESS=${ROBOUNIVERSE_EPISODES_PER_PROCESS:-}
@@ -126,7 +126,7 @@ esac
 # the run's RoboUniverse servers, a GPU of a simulator machine each
 ROBOUNIVERSE_SERVER_N=$((SIM_NNODES * ${SIM_GPUS_PER_NODE:-$GPUS_PER_NODE}))
 if [ -z "$ROBOUNIVERSE_WARM_WINDOW_SIZE" ]; then
-  _ru_total_procs=$((ROBOUNIVERSE_SERVER_N * ${ROBOUNIVERSE_PROCESSES_PER_GPU:-20}))
+  _ru_total_procs=$((ROBOUNIVERSE_SERVER_N * ${ROBOUNIVERSE_PROCESSES_PER_GPU:-6}))
   ROBOUNIVERSE_WARM_WINDOW_SIZE=$((_ru_total_procs / N - SIM_NNODES))
   if [ "$ROBOUNIVERSE_WARM_WINDOW_SIZE" -lt 1 ]; then
     ROBOUNIVERSE_WARM_WINDOW_SIZE=1
