@@ -738,7 +738,7 @@ void verify_attention(const at::Tensor& q, const at::Tensor& key, const at::Tens
   config.stream = stream;
   cudaLaunchAttribute attribute;
   attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attribute.val.programmaticStreamSerializationAllowed = 1;
+  attribute.val.programmaticStreamSerializationAllowed = 0;
   config.attrs = &attribute;
   config.numAttrs = 1;
   C10_CUDA_CHECK(cudaLaunchKernelEx(&config, merge_kernel, p, (int)ctas));

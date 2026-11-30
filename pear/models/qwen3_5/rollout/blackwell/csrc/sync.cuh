@@ -8,13 +8,12 @@
 
 namespace {
 
-// wait for the previous kernel's completion and its writes
-__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+// Programmatic Dependent Launch (PDL) is disabled on B200 (sm_100):
+// Under colocated GPU context-switching, allowing secondary kernels with programmaticStreamSerializationAllowed=1
+// to tail-overlap draining primary kernels lets stream_gemm<kPartials, PAIR=true> execute tcgen05.alloc.cta_group::2
+// (before pdl_wait) while sg_swiglu CTAs still hold TMEM prior to tc_dealloc, deadlocking the GPU pair in ar_norm.
+__device__ __forceinline__ void pdl_wait() {}
 
-// let the next kernel, a programmatic dependent, launch
-// Disabled on B200 (sm_100): calling griddepcontrol.launch_dependents before NVLink spin-wait loops in full-GPU
-// co-resident kernels (ar_norm, vision_ar) lets subsequent PDL-enabled kernels (stream_gemm, verify_sampler) grab SMs
-// and deadlock in griddepcontrol.wait while the remaining spin-wait CTAs cannot be scheduled.
 __device__ __forceinline__ void pdl_launch_next() {}
 
 __device__ __forceinline__ uint32_t ld_acquire_sys(const uint32_t* p) {

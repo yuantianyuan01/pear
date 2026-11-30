@@ -644,7 +644,7 @@ void launch_dependent(Kernel kernel, dim3 grid, cudaStream_t stream, Args... arg
   config.stream = stream;
   cudaLaunchAttribute attribute;
   attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attribute.val.programmaticStreamSerializationAllowed = 1;
+  attribute.val.programmaticStreamSerializationAllowed = 0;
   config.attrs = &attribute;
   config.numAttrs = 1;
   C10_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, args...));

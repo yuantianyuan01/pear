@@ -1472,7 +1472,7 @@ void launch_dependent(F* kernel, dim3 grid, int block, size_t smem, cudaStream_t
   config.stream = stream;
   cudaLaunchAttribute attribute;
   attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attribute.val.programmaticStreamSerializationAllowed = 1;
+  attribute.val.programmaticStreamSerializationAllowed = 0;
   config.attrs = &attribute;
   config.numAttrs = 1;
   C10_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, args...));
@@ -1554,7 +1554,7 @@ void gdn_verify(torch::Tensor qkvz, torch::Tensor ba, torch::Tensor out, torch::
     config.stream = stream;
     cudaLaunchAttribute attribute;
     attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attribute.val.programmaticStreamSerializationAllowed = 1;
+    attribute.val.programmaticStreamSerializationAllowed = 0;
     config.attrs = &attribute;
     config.numAttrs = 1;
     C10_CUDA_CHECK(cudaLaunchKernelEx(&config, gdn_verify_kernel<MT>, ly, sp));

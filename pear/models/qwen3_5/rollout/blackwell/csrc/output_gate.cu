@@ -77,7 +77,7 @@ torch::Tensor output_gate(torch::Tensor x, torch::Tensor gate) {
   config.stream = at::cuda::getCurrentCUDAStream();
   cudaLaunchAttribute attribute;
   attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attribute.val.programmaticStreamSerializationAllowed = 1;
+  attribute.val.programmaticStreamSerializationAllowed = 0;
   config.attrs = &attribute;
   config.numAttrs = 1;
   C10_CUDA_CHECK(cudaLaunchKernelEx(&config, output_gate_kernel, reinterpret_cast<const Bf16x8*>(x.data_ptr()),

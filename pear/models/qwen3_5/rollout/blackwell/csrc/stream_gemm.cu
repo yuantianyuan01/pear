@@ -365,7 +365,7 @@ void launch(const CUtensorMap& w_map, const CUtensorMap& x_map, const CUtensorMa
   config.stream = stream;
   cudaLaunchAttribute attributes[2];
   attributes[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attributes[0].val.programmaticStreamSerializationAllowed = 1;
+  attributes[0].val.programmaticStreamSerializationAllowed = 0;
   attributes[1].id = cudaLaunchAttributeClusterDimension;
   attributes[1].val.clusterDim.x = PAIR ? 2 : 1;
   attributes[1].val.clusterDim.y = 1;
@@ -537,7 +537,7 @@ torch::Tensor sg_logits(torch::Tensor x, torch::Tensor w, int64_t rows, int64_t 
   config.stream = stream;
   cudaLaunchAttribute attribute;
   attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attribute.val.programmaticStreamSerializationAllowed = 1;
+  attribute.val.programmaticStreamSerializationAllowed = 0;
   config.attrs = &attribute;
   config.numAttrs = 1;
   C10_CUDA_CHECK(
