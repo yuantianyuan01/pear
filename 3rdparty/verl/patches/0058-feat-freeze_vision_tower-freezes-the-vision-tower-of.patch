@@ -1,0 +1,593 @@
+From b9c9f51244a673ecc1075aeade4f91fbd583006c Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] feat: freeze_vision_tower freezes the vision tower of the
+ FSDP2 engine
+
+actor.freeze_vision_tower was declared (ActorConfig, actor.yaml) but nothing read it: a true value trained the vision
+tower as if it were unset. The FSDP2 engine now reads it from its fsdp_config, where FSDPActorConfig puts it:
+- before FSDP wraps the model, model.visual (the patch embedding, the blocks, the merger) takes requires_grad=False:
+  its forward on pixels builds no autograd graph, the backward stops at its features, and its parameters get no
+  gradient, so the gradient norm and its clip are the trainable parameters';
+- the optimizer holds the trainable parameters alone: no state for the tower, no update, no weight decay (AdamW
+  decays a parameter at a zero gradient too);
+- after the build the frozen set is checked (the tower's parameters and no other, none in the optimizer) and rank 0
+  prints the frozen and the trainable counts.
+FSDPCheckpointManager loads into such an optimizer its own checkpoints and those of a run that trained every
+parameter, the state of the frozen ones dropped by their place in the model's parameters; each loaded state tensor
+must have its parameter's shape, and any other number of saved parameters is refused: a frozen run's checkpoint
+resumes only frozen. Any other strategy refuses freeze_vision_tower (ActorConfig, FSDPEngineConfig), and so does LoRA;
+a freeze set on the fsdp_config alone, which the actor's key would overwrite, is refused too.
+---
+ .../config/test_actor_config_on_cpu.py        |  26 ++
+ .../test_fsdp_freeze_vision_tower_on_cpu.py   | 272 ++++++++++++++++++
+ verl/trainer/config/actor/actor.yaml          |   3 +-
+ .../checkpoint/fsdp_checkpoint_manager.py     |  62 +++-
+ verl/workers/config/actor.py                  |  14 +
+ verl/workers/config/engine.py                 |   5 +
+ verl/workers/engine/fsdp/transformer_impl.py  |  45 ++-
+ 7 files changed, 424 insertions(+), 3 deletions(-)
+ create mode 100644 tests/workers/test_fsdp_freeze_vision_tower_on_cpu.py
+
+diff --git a/tests/workers/config/test_actor_config_on_cpu.py b/tests/workers/config/test_actor_config_on_cpu.py
+index 464746b56ccb710f487590c992ddcea70c998663..89047e32c1c5b2dba86eb016e47af73786eac085 100644
+--- a/tests/workers/config/test_actor_config_on_cpu.py
++++ b/tests/workers/config/test_actor_config_on_cpu.py
+@@ -19,6 +19,7 @@ from verl.utils.config import omega_conf_to_dataclass
+ from verl.workers.config import (
+     ActorConfig,
+     FSDPActorConfig,
++    FSDPEngineConfig,
+     McoreActorConfig,
+     OptimizerConfig,
+ )
+@@ -230,6 +231,31 @@ class TestActorConfig(unittest.TestCase):
+             config.validate(n_gpus=8, train_batch_size=256, model_config=model_config)
+         self.assertIn("you must enable `use_remove_padding`", str(cm.exception))
+ 
++    def test_only_the_fsdp2_strategy_freezes_the_vision_tower(self):
++        """freeze_vision_tower reaches the FSDP2 engine's config; any other strategy refuses it."""
++        optim = OptimizerConfig(lr=0.1)
++        config = FSDPActorConfig(
++            strategy="fsdp2", freeze_vision_tower=True, use_dynamic_bsz=True, optim=optim, rollout_n=1
++        )
++        self.assertTrue(config.engine.freeze_vision_tower)
++
++        for actor_class, strategy in [(FSDPActorConfig, "fsdp"), (McoreActorConfig, "megatron")]:
++            with self.assertRaises(NotImplementedError) as cm:
++                actor_class(strategy=strategy, freeze_vision_tower=True, use_dynamic_bsz=True, optim=optim, rollout_n=1)
++            self.assertIn(f"not by strategy={strategy}", str(cm.exception))
++        with self.assertRaises(ValueError) as cm:
++            FSDPActorConfig(
++                strategy="fsdp2",
++                fsdp_config=FSDPEngineConfig(strategy="fsdp2", freeze_vision_tower=True),
++                use_dynamic_bsz=True,
++                optim=optim,
++                rollout_n=1,
++            )
++        self.assertIn("set on the actor (actor.freeze_vision_tower), not on its fsdp_config", str(cm.exception))
++        with self.assertRaises(NotImplementedError) as cm:
++            FSDPEngineConfig(strategy="fsdp", freeze_vision_tower=True)
++        self.assertIn("freeze_vision_tower requires training FSDP2, not strategy=fsdp", str(cm.exception))
++
+     def test_actor_config_validate_method_exceptions(self):
+         """Test that ActorConfig.validate() raises appropriate validation exceptions."""
+         optim = OptimizerConfig(lr=0.1)
+diff --git a/tests/workers/test_fsdp_freeze_vision_tower_on_cpu.py b/tests/workers/test_fsdp_freeze_vision_tower_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea37603faf397e0f125c97e9590797e6db18ab86
+--- /dev/null
++++ b/tests/workers/test_fsdp_freeze_vision_tower_on_cpu.py
+@@ -0,0 +1,272 @@
++"""freeze_vision_tower on the FSDP2 engine, with a tiny Qwen3.5 vision-language model sharded over 2 CPU ranks as the
++engine shards it (apply_fsdp2): the vision tower's parameters (model.visual: patch embedding, blocks, merger) and no
++other are frozen, its forward builds no autograd graph, and the optimizer holds the trainable parameters alone, so an
++update at a weight decay leaves the tower bitwise unchanged while the language model moves, and the gradient norm is
++the trainable parameters'. A frozen run resumes from a checkpoint of a run that trained the tower, the optimizer state
++of the tower's parameters dropped, and from its own; a run that trains the tower refuses a frozen run's checkpoint, and
++a frozen run an optimizer state of other shapes."""
++
++import os
++import shutil
++
++import pytest
++import torch
++import torch.distributed as dist
++import torch.multiprocessing as mp
++from torch.distributed.device_mesh import init_device_mesh
++from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
++
++from verl.utils import fsdp_utils
++from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
++from verl.utils.fsdp_utils import MixedPrecisionPolicy, apply_fsdp2
++from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig
++from verl.workers.engine.fsdp import transformer_impl
++from verl.workers.engine.fsdp.transformer_impl import VISION_TOWER, FSDPEngine
++
++WORLD = 2
++IMAGE_TOKEN = 63
++PATCH_DIM = 3 * 2 * 4 * 4  # channels x temporal patch x patch x patch
++GRID_THW = [[1, 2, 2]]  # one image of 2 x 2 patches: one token after the 2 x 2 merge
++INPUT_IDS = [[1, 2, 61, IMAGE_TOKEN, 3, 4]]
++CONFIG = Qwen3_5Config(
++    # full attention only: the Gated DeltaNet's kernels are the GPU's
++    text_config={
++        "vocab_size": 64,
++        "hidden_size": 32,
++        "intermediate_size": 64,
++        "num_hidden_layers": 2,
++        "num_attention_heads": 2,
++        "num_key_value_heads": 1,
++        "head_dim": 16,
++        "layer_types": ["full_attention", "full_attention"],
++    },
++    vision_config={
++        "depth": 2,
++        "hidden_size": 16,
++        "intermediate_size": 32,
++        "num_heads": 2,
++        "out_hidden_size": 32,
++        "patch_size": 4,
++        "spatial_merge_size": 2,
++        "temporal_patch_size": 2,
++        "num_position_embeddings": 16,
++    },
++    image_token_id=IMAGE_TOKEN,
++    video_token_id=62,
++    vision_start_token_id=61,
++)
++
++
++def _engine(freeze, mesh, reenable=None):
++    """FSDPEngine's model and optimizer built by its _build_model_optimizer on the tiny model (the same weights on
++    every rank), sharded by apply_fsdp2 on this host's CPU; ``reenable`` names a parameter whose freeze the sharding
++    undoes."""
++
++    def build_fsdp_module(module):
++        mp_policy = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
++        apply_fsdp2(module, {"mesh": mesh, "mp_policy": mp_policy}, engine.engine_config)
++        if reenable is not None:
++            module.get_parameter(reenable).requires_grad_(True)
++        return module
++
++    engine = object.__new__(FSDPEngine)
++    engine.engine_config = FSDPEngineConfig(strategy="fsdp2", freeze_vision_tower=freeze)
++    engine.optimizer_config = FSDPOptimizerConfig(lr=0.1, weight_decay=0.1, total_training_steps=10)
++    engine.rank = dist.get_rank()
++    engine._is_lora = False
++    engine._qat_enabled = False
++    engine.device_mesh = mesh
++    torch.manual_seed(0)
++    engine._build_module = lambda: Qwen3_5ForConditionalGeneration(CONFIG)
++    engine._build_fsdp_module = build_fsdp_module
++    engine._build_model_optimizer()
++    return engine
++
++
++def _step(engine):
++    """One update on a batch of this rank's own pixels: whether the tower's features carried an autograd graph, which
++    parameters got a gradient, the norm of the gradients, and the gradient norm the engine returned."""
++    features = []
++    hook = engine.module.get_submodule(VISION_TOWER).register_forward_hook(
++        lambda module, args, output: features.append(output.pooler_output)
++    )
++    torch.manual_seed(100 + dist.get_rank())
++    ids = torch.tensor(INPUT_IDS)
++    output = engine.module(
++        input_ids=ids,
++        labels=ids,
++        pixel_values=torch.randn(4, PATCH_DIM),
++        image_grid_thw=torch.tensor(GRID_THW),
++        mm_token_type_ids=(ids == IMAGE_TOKEN).long(),
++        use_cache=False,
++    )
++    output.loss.backward()
++    hook.remove()
++
++    with_grad = [name for name, param in engine.module.named_parameters() if param.grad is not None]
++    grads = [param.grad.full_tensor() for param in engine.module.parameters() if param.grad is not None]
++    return {
++        "graph": [feature.requires_grad or feature.grad_fn is not None for feature in features],
++        "with_grad": with_grad,
++        "trainable_grad_norm": torch.linalg.vector_norm(torch.stack([g.norm() for g in grads])).item(),
++        "grad_norm": engine.optimizer_step(),
++    }
++
++
++def _params(module):
++    """The full parameters by name (a collective: every rank takes them)."""
++    return {name: param.full_tensor() for name, param in module.named_parameters()}
++
++
++def _exp_avgs(engine):
++    """The full first moments by parameter name, of the parameters the optimizer has a state for."""
++    names = {id(param): name for name, param in engine.module.named_parameters()}
++    return {names[id(param)]: state["exp_avg"].full_tensor() for param, state in engine.optimizer.state.items()}
++
++
++def _run(rank, rendezvous_file, results_dir, scenario, args):
++    dist.init_process_group("gloo", init_method=f"file://{rendezvous_file}", rank=rank, world_size=WORLD)
++    # the CPU in place of the accelerator verl names even on a host without one
++    fsdp_utils.get_device_id = lambda: "cpu"
++    transformer_impl.log_gpu_memory_usage = lambda *args, **kwargs: None
++    # the mesh of FSDPEngine._init_device_mesh at fsdp_size >= the world size (create_device_mesh), on the CPU
++    mesh = init_device_mesh("cpu", mesh_shape=(WORLD,), mesh_dim_names=["fsdp"])
++    try:
++        result = scenario(mesh, *args)
++    except (RuntimeError, ValueError) as error:
++        result = {"refused": str(error)}
++    finally:
++        dist.destroy_process_group()
++    torch.save(result, os.path.join(results_dir, f"{rank}.pt"))
++
++
++def _spawn(tmp_path, scenario, *args):
++    """Every rank's result of ``scenario(mesh, *args)``, or of its refusal."""
++    results_dir = tmp_path / "results"
++    results_dir.mkdir()
++    mp.spawn(_run, args=(str(tmp_path / "rdzv"), str(results_dir), scenario, args), nprocs=WORLD, join=True)
++    return [torch.load(results_dir / f"{rank}.pt", weights_only=False) for rank in range(WORLD)]
++
++
++def _train_and_save(mesh, freeze, ckpt_dir):
++    """An engine's frozen set, one update and its checkpoint."""
++    engine = _engine(freeze, mesh)
++    before = _params(engine.module)
++    step = _step(engine)
++    after = _params(engine.module)
++    optimized = {id(param) for group in engine.optimizer.param_groups for param in group["params"]}
++    lr_scheduler = engine.lr_scheduler
++    lr_scheduler.step()
++    FSDPCheckpointManager(engine.module, engine.optimizer, lr_scheduler).save_checkpoint(ckpt_dir, global_step=1)
++    return {
++        **step,
++        "frozen": [name for name, param in engine.module.named_parameters() if not param.requires_grad],
++        # the parameters the optimizer holds (AdamW steps a parameter with a zero gradient too: its weight decay)
++        "optimized": [name for name, param in engine.module.named_parameters() if id(param) in optimized],
++        "changed": [name for name in before if not torch.equal(before[name], after[name])],
++        "params": after,
++        "exp_avgs": _exp_avgs(engine),
++    }
++
++
++def _resume(mesh, freeze, ckpt_dir):
++    """An engine resumed from a checkpoint, then one update."""
++    engine = _engine(freeze, mesh)
++    FSDPCheckpointManager(engine.module, engine.optimizer, engine.lr_scheduler).load_checkpoint(ckpt_dir)
++    loaded = {"params": _params(engine.module), "exp_avgs": _exp_avgs(engine)}
++    _step(engine)
++    after = _params(engine.module)
++    return {**loaded, "changed": [name for name in after if not torch.equal(loaded["params"][name], after[name])]}
++
++
++def _reenabled(mesh, name):
++    return _engine(True, mesh, reenable=name)
++
++
++@pytest.fixture(scope="module")
++def saved(tmp_path_factory):
++    """By whether the run froze the tower: rank 0's record of its update and the checkpoint it saved."""
++    runs = {}
++    for freeze in (False, True):
++        root = tmp_path_factory.mktemp(f"freeze_{freeze}")
++        results = _spawn(root, _train_and_save, freeze, str(root / "ckpt"))
++        runs[freeze] = (results[0], root / "ckpt")
++    return runs
++
++
++def _tower(names):
++    return [name for name in names if name.startswith(f"{VISION_TOWER}.")]
++
++
++def test_a_frozen_tower_builds_no_graph_gets_no_gradient_and_keeps_its_weights_through_an_update(saved):
++    frozen, _ = saved[True]
++    trained, _ = saved[False]
++    tower = _tower(trained["params"])
++    language_model = [name for name in trained["params"] if name not in tower]
++
++    # the patch embedding, the blocks and the merger: every parameter of the tower, and only those
++    assert {name.split(".")[2] for name in tower} == {"patch_embed", "pos_embed", "blocks", "merger"}
++    assert frozen["frozen"] == tower
++    assert frozen["graph"] == [False]
++    assert frozen["with_grad"] == frozen["optimized"] == language_model
++    # an update at weight decay 0.1 and lr 0.1 moves every language-model parameter and no parameter of the tower
++    assert frozen["changed"] == language_model
++    assert frozen["grad_norm"] == pytest.approx(frozen["trainable_grad_norm"], rel=1e-6)
++    # unfrozen, the same model trains its tower
++    assert trained["frozen"] == []
++    assert trained["graph"] == [True]
++    assert trained["with_grad"] == trained["optimized"] == trained["changed"] == tower + language_model
++
++
++def test_a_freeze_the_sharding_undid_is_refused_at_the_build(tmp_path):
++    name = f"{VISION_TOWER}.merger.linear_fc1.weight"
++
++    results = _spawn(tmp_path, _reenabled, name)
++
++    assert all(result["refused"].startswith("freeze_vision_tower: 32 parameters frozen, 33 in") for result in results)
++
++
++@pytest.mark.parametrize("saved_frozen", [False, True])
++def test_a_frozen_run_resumes_from_a_checkpoint_of_a_run_that_trained_the_tower_and_from_its_own(
++    saved, tmp_path, saved_frozen
++):
++    record, ckpt_dir = saved[saved_frozen]
++
++    [result, _] = _spawn(tmp_path, _resume, True, str(ckpt_dir))
++
++    tower = _tower(record["params"])
++    assert all(torch.equal(result["params"][name], record["params"][name]) for name in record["params"])
++    # the moments of the language model's parameters, none of the tower's
++    assert list(result["exp_avgs"]) == [name for name in record["exp_avgs"] if name not in tower]
++    assert all(torch.equal(result["exp_avgs"][name], record["exp_avgs"][name]) for name in result["exp_avgs"])
++    assert result["changed"] == [name for name in record["params"] if name not in tower]
++
++
++def test_a_run_that_trains_the_tower_refuses_a_frozen_run_s_checkpoint(saved, tmp_path):
++    _, ckpt_dir = saved[True]
++
++    results = _spawn(tmp_path, _resume, False, str(ckpt_dir))
++
++    assert all(
++        result["refused"].endswith("a run that froze parameters resumes only with them frozen") for result in results
++    )
++
++
++def test_a_frozen_run_refuses_an_optimizer_state_of_other_shapes(saved, tmp_path):
++    # the trained run's checkpoint with the states of its first two parameters (the patch embedding's weight and bias)
++    # swapped
++    _, ckpt_dir = saved[False]
++    swapped_dir = tmp_path / "swapped"
++    shutil.copytree(ckpt_dir, swapped_dir)
++    for rank in range(WORLD):
++        path = swapped_dir / f"optim_world_size_{WORLD}_rank_{rank}.pt"
++        state_dict = torch.load(path, weights_only=False)
++        state_dict["state"][0], state_dict["state"][1] = state_dict["state"][1], state_dict["state"][0]
++        torch.save(state_dict, path)
++
++    results = _spawn(tmp_path, _resume, True, str(swapped_dir))
++
++    assert all(
++        result["refused"].startswith("the checkpoint's optimizer state exp_avg of parameter 0 has shape [")
++        for result in results
++    )
+diff --git a/verl/trainer/config/actor/actor.yaml b/verl/trainer/config/actor/actor.yaml
+index 3f3e0dbeb522ccee613935d5d0e7a2f63a6579f1..21820496197524bc8fe42074933dabe00bb25ffb 100644
+--- a/verl/trainer/config/actor/actor.yaml
++++ b/verl/trainer/config/actor/actor.yaml
+@@ -48,7 +48,8 @@ tau_pos: 1.0
+ # negative tau for smoothing function in SAPO
+ tau_neg: 1.05
+ 
+-# Whether to freeze vision model, if set true, it will be freeze vision model
++# Whether the vision tower (model.visual: patch embedding, blocks, merger) keeps its weights: its parameters get no
++# gradient and no optimizer state. FSDP2 only (strategy fsdp2): any other strategy refuses it
+ freeze_vision_tower: false
+ 
+ # policy loss config
+diff --git a/verl/utils/checkpoint/fsdp_checkpoint_manager.py b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
+index 2810ddd0b0b4336a5868959d5ed1ee802c54fab2..d8ef99ebd2951581f31e03f90ae6ac5b5d53b024 100644
+--- a/verl/utils/checkpoint/fsdp_checkpoint_manager.py
++++ b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
+@@ -290,7 +290,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+                 )
+                 local_optim_path = copy_to_local(remote_optim_path)
+                 optimizer_state_dict = torch.load(local_optim_path, weights_only=False)
+-                optimizer_state_dict = self._backfill_optimizer_state(self._on_current_mesh(optimizer_state_dict))
++                optimizer_state_dict = self._backfill_optimizer_state(
++                    self._on_this_optimizer(self._on_current_mesh(optimizer_state_dict))
++                )
+                 self.optimizer.load_state_dict(optimizer_state_dict)
+                 log_with_rank(f"Loaded optimizer from {remote_optim_path}", rank=self.rank, logger=logger)
+ 
+@@ -352,6 +354,64 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+             return state_dict  # no DTensor parameters (FSDP1): the files hold this rank's shards as they are
+         return remesh_state_dict(state_dict, mesh)
+ 
++    def _on_this_optimizer(self, state_dict: dict) -> dict:
++        """``state_dict``, a saved optimizer state, on this run's optimizer. An optimizer that leaves out the model's
++        frozen parameters (freeze_vision_tower) loads its own state, and the state of an optimizer of every parameter
++        (a run that trained them all) with the frozen ones' dropped: the saved parameters are the model's, in its
++        order. Each loaded state tensor must then have its parameter's shape. Any other number of saved parameters is
++        refused: a run that froze parameters resumes only with them frozen."""
++        if "param_groups" not in state_dict:
++            return state_dict  # a flattened DSD optimizer state (veomni's), keyed by parameter names
++
++        params = [param for group in self.optimizer.param_groups for param in group["params"]]
++        model_params = list(self.model.parameters())
++        saved_ids = [saved_id for group in state_dict["param_groups"] for saved_id in group["params"]]
++        trains_all = len(params) == len(model_params)
++        if trains_all and len(saved_ids) == len(params):
++            return state_dict  # nothing left out: torch's load_state_dict takes it as it is
++
++        if len(saved_ids) == len(params) and not trains_all:
++            saved_params = params
++        elif (
++            len(saved_ids) == len(model_params)
++            and len(state_dict["param_groups"]) == len(self.optimizer.param_groups) == 1
++            and [id(param) for param in model_params if param.requires_grad] == [id(param) for param in params]
++        ):
++            saved_params = model_params
++        else:
++            raise ValueError(
++                f"the checkpoint's optimizer holds {len(saved_ids)} parameters, this run's {len(params)} of the "
++                f"model's {len(model_params)}: a checkpoint loads into an optimizer of the same parameters, or of the "
++                f"model's trainable ones when it holds every parameter of the model (a run frozen from one that was "
++                f"not); a run that froze parameters resumes only with them frozen"
++            )
++
++        state = state_dict["state"]
++        for saved_id, param in zip(saved_ids, saved_params, strict=True):
++            if saved_id not in state:
++                continue  # a parameter the saved optimizer never stepped
++            for key, value in state[saved_id].items():
++                if torch.is_tensor(value) and value.dim() > 0 and value.shape != param.shape:
++                    raise ValueError(
++                        f"the checkpoint's optimizer state {key} of parameter {saved_id} has shape "
++                        f"{list(value.shape)}, its parameter {list(param.shape)}"
++                    )
++        if saved_params is params:
++            return state_dict
++
++        kept_ids = [saved_id for saved_id, param in zip(saved_ids, model_params, strict=True) if param.requires_grad]
++        log_with_rank(
++            f"the optimizer state of {len(saved_ids) - len(kept_ids)} parameters frozen in this run is not loaded",
++            rank=self.rank,
++            logger=logger,
++            log_only_rank_0=True,
++        )
++        [group] = state_dict["param_groups"]
++        return {
++            "state": {i: state[saved_id] for i, saved_id in enumerate(kept_ids) if saved_id in state},
++            "param_groups": [{**group, "params": list(range(len(kept_ids)))}],
++        }
++
+     def _device_mesh(self):
+         """The device mesh of the model's DTensor parameters (FSDP2), or None when it has none (FSDP1)."""
+         meshes = {p.device_mesh for p in self.model.parameters() if isinstance(p, DTensor)}
+diff --git a/verl/workers/config/actor.py b/verl/workers/config/actor.py
+index 5ca39ca5f18b65357b27f04573b53bfdf3f5f494..0a2a747d57e0734d3d1633e79b11a7987c8bc204 100644
+--- a/verl/workers/config/actor.py
++++ b/verl/workers/config/actor.py
+@@ -118,6 +118,9 @@ class ActorConfig(BaseConfig):
+         clip_ratio (float): PPO clipping ratio for policy loss.
+         clip_ratio_low (float): Lower bound for PPO clipping ratio.
+         clip_ratio_high (float): Upper bound for PPO clipping ratio.
++        freeze_vision_tower (bool): Whether the vision tower (model.visual) keeps its weights: its parameters get no
++            gradient and no optimizer state. FSDP2 only (the engine reads it from its fsdp_config): any other strategy
++            refuses it.
+         policy_loss (PolicyLossConfig): Configuration for policy loss computation.
+         clip_ratio_c (float): Clipping ratio for critic loss.
+         loss_agg_mode (str): Loss aggregation mode, including 'token-mean', 'token-sum', and sequence modes.
+@@ -196,6 +199,11 @@ class ActorConfig(BaseConfig):
+         """Validate actor configuration parameters."""
+         assert self.strategy != MISSING
+         assert self.rollout_n != MISSING
++        # only the FSDP2 engine freezes the vision tower: another one would train it as if the key were unset
++        if self.freeze_vision_tower and self.strategy != "fsdp2":
++            raise NotImplementedError(
++                f"freeze_vision_tower is implemented by the FSDP2 engine only, not by strategy={self.strategy}"
++            )
+         if not self.use_dynamic_bsz:
+             if self.ppo_micro_batch_size is not None and self.ppo_micro_batch_size_per_gpu is not None:
+                 raise ValueError(
+@@ -323,6 +331,12 @@ class FSDPActorConfig(ActorConfig):
+         # EngineConfig.strategy defaults to None, so without this, engine_workers.py always
+         # falls back to FSDP1 even when actor.strategy="fsdp2".
+         object.__setattr__(self.engine, "strategy", self.strategy)
++        # the engine reads the freeze from its own config, which takes it from the actor's key alone
++        if self.engine.freeze_vision_tower and not self.freeze_vision_tower:
++            raise ValueError(
++                "freeze_vision_tower is set on the actor (actor.freeze_vision_tower), not on its fsdp_config"
++            )
++        object.__setattr__(self.engine, "freeze_vision_tower", self.freeze_vision_tower)
+ 
+         # backward compatibility
+         if self.ulysses_sequence_parallel_size > 1:
+diff --git a/verl/workers/config/engine.py b/verl/workers/config/engine.py
+index a323cf10348bbf929d7a4a6a13461b0ae2945bfc..2a3c819079265804da789154497c89c2d1f24a0d 100644
+--- a/verl/workers/config/engine.py
++++ b/verl/workers/config/engine.py
+@@ -280,6 +280,8 @@ class FSDPEngineConfig(EngineConfig):
+             within-budget micro-batch onto a single shape. Only read when ``pad_to_length=True``.
+             default 1024
+         qat (QATEngineConfig): QAT configuration, default disabled
++        freeze_vision_tower (bool): Whether the vision tower (model.visual) keeps its weights: its parameters get no
++            gradient and stay out of the optimizer. Set from the actor's freeze_vision_tower. FSDP2 only, default False
+     """
+ 
+     # ulysses_sequence_parallel_size is mutable for backward compatibility
+@@ -309,6 +311,7 @@ class FSDPEngineConfig(EngineConfig):
+ 
+     # Load optimizer states only for parameter updates inside automatic train mode.
+     optimizer_offload_step: bool = False
++    freeze_vision_tower: bool = False
+ 
+     def __post_init__(self):
+         super().__post_init__()
+@@ -317,6 +320,8 @@ class FSDPEngineConfig(EngineConfig):
+             self.strategy != "fsdp2" or not self.optimizer_offload or self.offload_policy or self.forward_only
+         ):
+             raise ValueError("optimizer_offload_step requires training FSDP2 with manual optimizer_offload")
++        if self.freeze_vision_tower and (self.strategy != "fsdp2" or self.forward_only):
++            raise NotImplementedError(f"freeze_vision_tower requires training FSDP2, not strategy={self.strategy}")
+ 
+ 
+ @dataclass
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index a970643713008c0217fb31e5a34db92161facb4d..4a57ac49b9e83d0e1be3c72aa5104a9091f6b77a 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -88,6 +88,10 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+ 
+ device_name = get_device_name()
+ 
++# the vision tower of the vision-language models this engine trains (Qwen2.5-VL, Qwen3-VL, Qwen3.5), with its patch
++# embedding and its merger: what freeze_vision_tower freezes
++VISION_TOWER = "model.visual"
++
+ 
+ def _is_scalar_unit_temperature(temperature) -> bool:
+     """Return whether a host scalar temperature makes scaling a no-op."""
+@@ -512,7 +516,12 @@ class FSDPEngine(BaseEngine):
+     def _build_optimizer(self, module):
+         from verl.workers.config.optimizer import build_optimizer
+ 
+-        optimizer = build_optimizer(module.parameters(), self.optimizer_config)
++        params = module.parameters()
++        if self.engine_config.freeze_vision_tower:
++            # the frozen parameters stay out: never stepped, not even by AdamW's weight decay, which a zero gradient
++            # would still apply
++            params = [param for param in params if param.requires_grad]
++        optimizer = build_optimizer(params, self.optimizer_config)
+ 
+         return optimizer
+ 
+@@ -618,6 +627,20 @@ class FSDPEngine(BaseEngine):
+         if self._qat_enabled and not self.engine_config.forward_only:
+             module = self._apply_qat(module)
+ 
++        # freeze_vision_tower: the vision tower keeps its weights. Its parameters need no gradient, so its forward on
++        # pixels builds no autograd graph and the backward stops at its features; the optimizer leaves them out
++        # (_build_optimizer): no state, no update, no weight decay
++        if self.engine_config.freeze_vision_tower:
++            if self._is_lora:
++                raise NotImplementedError("freeze_vision_tower freezes the vision tower of full training, not of LoRA")
++            try:
++                vision_tower = module.get_submodule(VISION_TOWER)
++            except AttributeError as error:
++                raise ValueError(
++                    f"freeze_vision_tower: {type(module).__name__} has no vision tower at {VISION_TOWER}"
++                ) from error
++            vision_tower.requires_grad_(False)
++
+         # Synchronize all distributed processes before proceeding
+         torch.distributed.barrier()
+         if self.rank == 0:
+@@ -643,6 +666,26 @@ class FSDPEngine(BaseEngine):
+         self.optimizer = optimizer
+         self.lr_scheduler = lr_scheduler
+ 
++        if self.engine_config.freeze_vision_tower:
++            # what FSDP wrapped is frozen as set: the vision tower's parameters and no other, none of them optimized
++            tower = dict(module.get_submodule(VISION_TOWER).named_parameters(prefix=VISION_TOWER))
++            frozen = [name for name, param in module.named_parameters() if not param.requires_grad]
++            trainable = [id(param) for param in module.parameters() if param.requires_grad]
++            optimized = [id(param) for group in optimizer.param_groups for param in group["params"]]
++            if frozen != list(tower) or optimized != trainable:
++                raise RuntimeError(
++                    f"freeze_vision_tower: {len(frozen)} parameters frozen, {len(tower)} in {VISION_TOWER}; the "
++                    f"optimizer holds {len(optimized)}, of {len(trainable)} trainable"
++                )
++            if self.rank == 0:
++                frozen_numel = sum(param.numel() for param in tower.values())
++                trainable_numel = sum(param.numel() for param in module.parameters() if param.requires_grad)
++                print(
++                    f"freeze_vision_tower: {len(frozen)} parameters of {VISION_TOWER} frozen ({frozen_numel:,} "
++                    f"elements), {len(trainable)} trainable in the optimizer ({trainable_numel:,} elements)",
++                    flush=True,
++                )
++
+     def _warm_up_replicate_group(self, module):
+         """All-reduce on an HSDP training engine's replicate group while the device memory is still free."""
+         # NCCL sets up a group's communicator and buffers at its first collective, outside PyTorch's allocator, which
