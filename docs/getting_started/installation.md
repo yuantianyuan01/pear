@@ -29,7 +29,7 @@ bash scripts/install.sh libero_run
 
 1. The base model, from the Hugging Face Hub
 2. The LIBERO simulator environment
-3. The training and rollout environment: PyTorch, vLLM, the patched veRL and PEAR
+3. The training and rollout environment: PyTorch, vLLM, the patched verl and PEAR
 4. A check on the GPU: the environment's tests, then one action in a simulator
 
 A successful install ends with the simulator's reply:
@@ -62,6 +62,7 @@ bash scripts/install.sh libero_run   # on a GPU node: finds the rest built, and 
 | `numactl` | numactl, on a node that lacks it |
 | `station` | The robot station's environment, on the computer of its robot ([Deploying Qwen3.8-27B-PEAR](../../examples/models/qwen3_8_27b_pear/deploy/README.md#drive-a-robot)) |
 | `server` | The model server's environment, on the machine of its GPU ([Deploying Qwen3.8-27B-PEAR](../../examples/models/qwen3_8_27b_pear/deploy/README.md)) |
+| `claude_code` | The Claude Code session service's environment, beside the model server ([Deploying Qwen3.8-27B-PEAR](../../examples/models/qwen3_8_27b_pear/deploy/README.md#serve-through-claude-code)) |
 
 RoboDojo and RoboLab run Isaac Sim and need more setup. Their guides are coming soon.
 

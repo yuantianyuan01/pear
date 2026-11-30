@@ -26,12 +26,13 @@ an open 27B reasoning model learns to use real robots entirely in simulation, wi
 
 PEAR trains with:
 
-- Fully asynchronous RL on [veRL](https://github.com/volcengine/verl)
-- GRPO, dynamic sampling, and Score Centering
+- Fully asynchronous RL on [verl](https://github.com/volcengine/verl)
+- GRPO, dynamic sampling, and score centering
 - FSDP and sequence parallelism for long-context training
 - Memory-efficient training with gradient checkpointing and activation offloading
 - Prefix caching across rounds, with [LMCache](https://github.com/LMCache/LMCache) offloading the KV cache to CPU
   memory
+- Rollouts with MTP speculative decoding
 - Optimized kernels for H100, H200 and GB300
 - Simulators on the same Ray cluster: MuJoCo on CPUs, Isaac Sim on GPUs
 
@@ -44,6 +45,12 @@ PEAR deploys with:
 
 - A [model server](examples/models/qwen3_8_27b_pear/deploy/README.md): vLLM server on one RTX 5090 or GB300, with decode megakernels
 - A [robot station](examples/models/qwen3_8_27b_pear/deploy/README.md#drive-a-robot): the agent loop that drives a YAM or an SO-101 robot
+
+## News
+
+- [2026/11] PEAR now trains with [MTP speculative decoding](examples/models/qwen3_8_27b_pear/train/README.md#variables) by default, which makes **end-to-end training ~40% faster**.
+- [2026/11] We released a [DFlash2 checkpoint](https://huggingface.co/mit-han-lab/Qwen3.8-27B-PEAR-DFlash2) for Qwen3.8-27B-PEAR. With it, the NVFP4 model decodes at **921 tokens/s** on one GB300 and **262 tokens/s** on one RTX 5090.
+- [2026/11] The robot station can now serve the model through [Claude Code](examples/models/qwen3_8_27b_pear/deploy/README.md#serve-through-claude-code), which compacts a task's conversation whenever the context fills, supporting tasks of unlimited length!
 
 ## Getting Started
 
@@ -96,5 +103,5 @@ To add another simulator suite, follow [Adding a simulator suite](docs/guides/ad
 
 ## Acknowledgment
 
-PEAR is built upon [veRL](https://github.com/volcengine/verl) and [LMCache](https://github.com/LMCache/LMCache), and
+PEAR is built upon [verl](https://github.com/volcengine/verl) and [LMCache](https://github.com/LMCache/LMCache), and
 uses [vLLM](https://github.com/vllm-project/vllm), and [Ray](https://github.com/ray-project/ray).

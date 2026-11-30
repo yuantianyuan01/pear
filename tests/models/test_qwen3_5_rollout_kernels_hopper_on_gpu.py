@@ -5,12 +5,15 @@ import pytest
 import torch
 import torch.nn.functional as F
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config.cache import CacheConfig
 from vllm.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
     init_distributed_environment,
     initialize_model_parallel,
 )
+from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
+from vllm.models.qwen3_5.nvidia.model import Qwen3_5RMSNorm as VllmQwen3_5RMSNorm
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
 from vllm.third_party.flash_linear_attention.ops.chunk_o import chunk_fwd_kernel_o
@@ -21,20 +24,27 @@ from vllm.third_party.flash_linear_attention.ops.solve_tril import (
     merge_16x16_to_64x64_inverse_kernel,
 )
 from vllm.third_party.flash_linear_attention.ops.wy_fast import recompute_w_u_fwd_kernel
+from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+from vllm.v1.worker.utils import select_common_block_size
 
-from pear.models.qwen3_5.rollout.hopper.all_reduce import DecodeAllReduce
+from nonfinite_rows import NonfiniteRows
+from pear.models.qwen3_5.rollout.hopper.all_reduce import AllReduceNorm
 from pear.models.qwen3_5.rollout.hopper.attention import (
     HEAD_DIM,
     QUERY_HEADS,
+    VERIFY_QUERY_LENS,
+    AttentionStepBuffers,
     HopperFlashAttentionImpl,
-    HopperFlashAttentionMetadataBuilder,
 )
 from pear.models.qwen3_5.rollout.hopper.cudagraph import HopperMixedStepGraphs
 from pear.models.qwen3_5.rollout.hopper.extension import HopperExtension
 from pear.models.qwen3_5.rollout.hopper.gdn import CHUNK, FusedGDNDecode, GDNLayout, MixedStepGDNCore
 from pear.models.qwen3_5.rollout.hopper.gpu_backend import HopperRolloutGpuBackend
+from pear.models.qwen3_5.rollout.hopper.model import HopperQwen3_5DecoderLayer
 from pear.models.qwen3_5.rollout.hopper.sampler import HopperSampler
-from verl.utils.net_utils import get_free_port
 
 # the GPU backend's own tests run on the GPUs that select it
 pytestmark = pytest.mark.skipif(
@@ -51,16 +61,32 @@ SLOTS = 8  # state slots of the pool; slot 0 is the null block, the padding rows
 EPS = 1e-6  # the gated norm's and the RMSNorm's epsilon
 L2_EPS = 1e-6  # vLLM's q / k l2norm epsilon, under the square root
 GRAPH_ROWS = 256  # the token count a mixed-step graph pads the test batch to
+ABOVE_GRAPH_ROWS = HopperMixedStepGraphs.MAX_TOKENS + 8  # a mixed step above the largest mixed-step graph
 KV_BLOCKS = 200  # pages of the attention test's KV cache
-PAGE = HopperFlashAttentionMetadataBuilder.PAGE  # tokens per page
+KV_HEADS = 1  # the attention's KV heads on one of four ranks
+CONV_WIDTH = 4  # the Gated DeltaNet's causal conv taps
+PARTIAL_TILE_PAGE = 784  # a page of twelve of the decode kernel's 64-token tiles and a partial one of 16 tokens
 HIDDEN = 5120  # the model's hidden size
+VERIFY_ROWS = 64 * 4  # a verify step's rows: 64 requests' last tokens and three drafts each
+UNIFORM_DECODE_ROWS = 128 * 4  # the uniform decode steps' rows at most: max_num_seqs of 128 at three drafts
 VOCAB = 248320
 NORM_BIAS = 1.0  # Qwen3.5's RMSNorm scales by 1 + w (FlashInfer's weight_bias)
-LOCALHOST = "127.0.0.1"
 SAMPLER_ROWS = 64  # a decode step's rows
 MAX_LOGPROBS = HopperSampler.MAX_LOGPROBS  # the largest top-K the sampler's kernels keep
 DRAWS = 50  # sampler calls of the distribution check, over 256 rows each
 SAMPLER_SEED = 5  # the seed of the sampler's draws in its test
+TOO_MANY_ROWS = 65536  # one row more than a grid's y dimension takes (65535)
+SHORT_VOCAB = 128  # a vocabulary short enough for that many rows
+ROW_RECORD_BYTES = 512  # more than one row's records in the sampler's workspace: its chunk's and its own
+UNWRITTEN = -1  # an id and a rank no pass of the sampler writes
+REFUSED_LAUNCH = "CUDA error: invalid (configuration )?argument"  # the runtime's errors for launch parameters
+NONFINITE_TEMPERATURE = 0.8  # the temperature of the sampler's rows of NaN and infinite logits
+NONFINITE_REQUESTS = ["a-finite-request", "the-request"]  # the step's requests: a finite row, then the row of a kind
+BF16_ROUNDING = 2**-8  # a bf16 rounding's relative error, with margin (half an ulp is 2^-9)
+FP32_ROUNDING = 2**-20  # the relative error of a few fp32 roundings of a sum, against its terms' magnitudes
+NORM_ATOL = 1e-5  # the normed rows' absolute tolerance beside BF16_ROUNDING, for rows near zero
+STREAM_LAYERS = 3  # decoder layers of the residual stream check
+PARTIAL_SCALES = (0.25, 0.5, -0.125, 0.375)  # the stub sublayers' row-parallel partials: the normed rows times these
 
 
 def gdn_layer(generator: torch.Generator) -> types.SimpleNamespace:
@@ -261,26 +287,42 @@ def test_the_chunk_kernels_equal_flas():
     assert torch.equal(layer.kv_cache[1][prefills], final)
 
 
+def attention_page() -> int:
+    """The tokens per page of an H100 replica's attention as vLLM derives them for Qwen3.8-27B at TP4: the hybrid
+    KV cache block that holds a Gated DeltaNet state (Platform._align_hybrid_block_size from FlashAttention's preferred
+    block), which FlashAttention-3 takes whole (select_common_block_size)."""
+    attention_bytes = FullAttentionSpec(
+        block_size=1, num_kv_heads=KV_HEADS, head_size=HEAD_DIM, dtype=torch.bfloat16
+    ).page_size_bytes
+    shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(TP, TP * H, TP * HV, K, V, CONV_WIDTH)
+    mamba_bytes = MambaSpec(shapes=shapes, dtypes=HopperRolloutGpuBackend.STATE_DTYPES, block_size=-1).page_size_bytes
+    preferred_block = FlashAttentionBackend.get_preferred_block_size(CacheConfig.DEFAULT_BLOCK_SIZE)
+    hybrid_block = preferred_block * cdiv(mamba_bytes, preferred_block * attention_bytes)
+
+    return select_common_block_size(hybrid_block, [FlashAttentionBackend])
+
+
 def test_the_split_decode_attention_matches_the_reference():
     HopperExtension.load()
+    page = attention_page()
     generator = torch.Generator(device=DEVICE).manual_seed(2)
     rng = np.random.default_rng(2)
-    kv = torch.randn(KV_BLOCKS, PAGE, 1, 2 * HEAD_DIM, generator=generator, device=DEVICE).bfloat16()
+    kv = torch.randn(KV_BLOCKS, page, 1, 2 * HEAD_DIM, generator=generator, device=DEVICE).bfloat16()
     state = HopperFlashAttentionImpl.device_state(kv.device)
     scale = HEAD_DIM**-0.5
     # one token, page multiples and their neighbours, a long sequence beside short ones, a pure decode step
-    cases = [[1], [PAGE, 2 * PAGE, PAGE - 1, PAGE + 1], [40000, 1, 1, 7], rng.integers(1, 3000, 48).tolist()]
+    cases = [[1], [page, 2 * page, page - 1, page + 1], [40000, 1, 1, 7], rng.integers(1, 3000, 48).tolist()]
 
     for lens in cases:
         n = len(lens)
-        pages = [(length + PAGE - 1) // PAGE for length in lens]
+        num_pages = [(length + page - 1) // page for length in lens]
         order = rng.permutation(KV_BLOCKS)
-        table = torch.zeros(n, max(pages) + 2, dtype=torch.int32)
+        table = torch.zeros(n, max(num_pages) + 2, dtype=torch.int32)
         cache = kv.clone()
         for i, length in enumerate(lens):
-            table[i, : pages[i]] = torch.from_numpy(order[sum(pages[:i]) : sum(pages[: i + 1])])
+            table[i, : num_pages[i]] = torch.from_numpy(order[sum(num_pages[:i]) : sum(num_pages[: i + 1])])
             # the rows past the sequence's end in its last page are stale
-            cache[int(table[i, pages[i] - 1]), length - (pages[i] - 1) * PAGE :] = float("nan")
+            cache[int(table[i, num_pages[i] - 1]), length - (num_pages[i] - 1) * page :] = float("nan")
         table = table.to(DEVICE)
         seq_lens = torch.tensor(lens, dtype=torch.int32, device=DEVICE)
         q = (torch.randn(n, QUERY_HEADS + 2, HEAD_DIM, generator=generator, device=DEVICE) * 2).bfloat16()[
@@ -288,85 +330,302 @@ def test_the_split_decode_attention_matches_the_reference():
         ]
         want = []
         for i, length in enumerate(lens):
-            rows = cache[table[i, : pages[i]].long(), :, 0].reshape(-1, 2 * HEAD_DIM)[:length].double()
+            rows = cache[table[i, : num_pages[i]].long(), :, 0].reshape(-1, 2 * HEAD_DIM)[:length].double()
             weights = torch.softmax(q[i].double() @ rows[:, :HEAD_DIM].T * scale, -1)
             want.append(weights @ rows[:, HEAD_DIM:])
         want = torch.stack(want)
 
-        # all rows decoding, or the leading half (a mixed step's: FlashAttention-3 computes the others)
+        # all rows decoding, or the leading half (a mixed step's: FlashAttention-3 computes the others); a pure decode
+        # step's kernel runs alone
         for decodes in (n, n // 2):
             for ctas in (HopperFlashAttentionImpl.MIXED_CTAS, HopperFlashAttentionImpl.DECODE_CTAS):
                 out = torch.full((n, QUERY_HEADS, HEAD_DIM), 7.0, dtype=torch.bfloat16, device=DEVICE)
                 num_decode_rows = torch.tensor([decodes], dtype=torch.int32, device=DEVICE)
+                is_alone = ctas == HopperFlashAttentionImpl.DECODE_CTAS
                 torch.ops.pear_rollout_hopper.split_decode_attention(
-                    q, cache, table, seq_lens, num_decode_rows, out, state["part_o"], state["part_ml"],
-                    state["counters"], scale, ctas, n,
+                    q, cache, table, seq_lens, num_decode_rows, out, state["part_o"], state["part_ml"], scale, ctas,
+                    n, 1, is_alone,
                 )  # fmt: skip
                 torch.cuda.synchronize()
                 torch.testing.assert_close(out[:decodes].double(), want[:decodes], rtol=0, atol=2e-2)
-                assert (out[decodes:] == 7.0).all() and not state["counters"].any()
+                assert (out[decodes:] == 7.0).all()
 
 
-def four_rank_checks(rank: int, port: int) -> None:
-    """The decode all-reduce + residual + RMSNorm on one of four ranks."""
+def test_the_split_decode_attention_refuses_a_page_of_a_partial_tile():
+    # the kernel reads whole 64-token tiles of a page (vLLM 0.34's H100 page is thirteen)
+    HopperExtension.load()
+    kv = torch.zeros(KV_BLOCKS, PARTIAL_TILE_PAGE, 1, 2 * HEAD_DIM, dtype=torch.bfloat16, device=DEVICE)
+    state = HopperFlashAttentionImpl.device_state(kv.device)
+    q = torch.zeros(1, QUERY_HEADS, HEAD_DIM, dtype=torch.bfloat16, device=DEVICE)
+
+    with pytest.raises(RuntimeError, match="pages of whole 64-token tiles"):
+        torch.ops.pear_rollout_hopper.split_decode_attention(
+            q, kv, torch.zeros(1, 1, dtype=torch.int32, device=DEVICE), torch.ones(1, dtype=torch.int32, device=DEVICE),
+            torch.ones(1, dtype=torch.int32, device=DEVICE), torch.empty_like(q), state["part_o"], state["part_ml"],
+            HEAD_DIM**-0.5, HopperFlashAttentionImpl.DECODE_CTAS, 1, 1, True,
+        )  # fmt: skip
+
+
+class TestSplitDecodeAttentionAtQueryLengths:
+    """split_decode_attention against fp64 attention, causal within a request's block of query tokens, at the query
+    lengths of a decode step and of the verify steps of three and seven drafts."""
+
+    TOLERANCE = 5e-3  # a query row's relative L2 error; the kernel's is about 2e-3 (bf16 output)
+    CASES = {
+        "tile and page boundaries": [8, 9, 63, 64, 65, 127, 128, 129, 831, 832, 833, 1663, 1664, 1665, 4000, 10000],
+        "one sequence over every CTA": [160000],
+        "the most requests": [100 + 7 * i for i in range(256)],
+        "empty requests among others": [0, 3000, 0, 50000, 0, 0, 900, 0],
+        "unequal lengths": [70000, 70],
+    }
+    MIXED_STEP_LENGTHS = [5000, 20000, 300, 7000, 64, 128]  # its first rows decode, the others are prefill rows
+    MIXED_STEP_DECODE_ROWS = 3
+
+    @pytest.mark.parametrize("query_len", [1, *VERIFY_QUERY_LENS])
+    @pytest.mark.parametrize("case", list(CASES))
+    def test_every_row_matches_fp64(self, case, query_len):
+        lengths = [length if length == 0 else max(length, query_len) for length in self.CASES[case]]
+        n = len(lengths)
+        error = self.max_error(lengths, query_len, n, HopperFlashAttentionImpl.DECODE_CTAS, True)
+        assert error < self.TOLERANCE
+
+    def test_the_decode_rows_of_a_mixed_step_match_fp64(self):
+        lengths, decodes = self.MIXED_STEP_LENGTHS, self.MIXED_STEP_DECODE_ROWS
+        assert self.max_error(lengths, 1, decodes, HopperFlashAttentionImpl.MIXED_CTAS, False) < self.TOLERANCE
+
+    @staticmethod
+    def max_error(lengths, query_len: int, num_decode_rows: int, ctas: int, is_alone: bool) -> float:
+        """The largest relative error of the decode rows' outputs, pages in random order."""
+        HopperExtension.load()
+        page = attention_page()
+        generator = torch.Generator(device=DEVICE).manual_seed(0)
+        n, T = len(lengths), query_len
+        pages = [max(1, -(-length // page)) for length in lengths]
+        cache = torch.randn(sum(pages) + 1, page, 1, 2 * HEAD_DIM, generator=generator, device=DEVICE).bfloat16()
+        order = torch.randperm(sum(pages), generator=generator, device=DEVICE).int() + 1  # block 0 unused
+        table = torch.zeros(n, max(pages), dtype=torch.int32, device=DEVICE)
+        for i, count in enumerate(pages):
+            table[i, :count] = order[sum(pages[:i]) : sum(pages[: i + 1])]
+        q = torch.randn(n * T, QUERY_HEADS, HEAD_DIM, generator=generator, device=DEVICE).bfloat16()
+        out = torch.full_like(q, float("nan"))
+        state = HopperFlashAttentionImpl.device_state(cache.device)
+
+        torch.ops.pear_rollout_hopper.split_decode_attention(
+            q, cache, table, torch.tensor(lengths, dtype=torch.int32, device=DEVICE),
+            torch.tensor([num_decode_rows], dtype=torch.int32, device=DEVICE), out, state["part_o"], state["part_ml"],
+            HEAD_DIM**-0.5, ctas, n, T, is_alone,
+        )  # fmt: skip
+
+        worst = 0.0
+        for i, length in enumerate(lengths[:num_decode_rows]):
+            if length == 0:
+                continue
+            rows = cache[table[i, : -(-length // page)].long()].reshape(-1, 2 * HEAD_DIM)[:length].double()
+            keys, values = rows[:, :HEAD_DIM], rows[:, HEAD_DIM:]
+            scores = torch.einsum("thd,ld->thl", q[i * T : (i + 1) * T].double(), keys) * HEAD_DIM**-0.5
+            # query token t sees the keys up to length - T + t
+            sees = (
+                torch.arange(length, device=DEVICE)[None, :] <= (length - T + torch.arange(T, device=DEVICE))[:, None]
+            )
+            weights = scores.masked_fill(~sees[:, None, :], float("-inf")).softmax(-1)
+            reference = torch.einsum("thl,ld->thd", weights, values)
+            got = out[i * T : (i + 1) * T].double()
+            error = ((got - reference).norm(dim=-1) / reference.norm(dim=-1)).max().item()
+            worst = max(worst, error if error == error else float("inf"))
+        return worst
+
+
+def test_a_pure_decode_step_s_padding_rows_take_no_work():
+    # a pure decode step counts every row as a decode row, a FULL graph's padding requests (no context) among them
+    HopperExtension.load()
+    generator = torch.Generator(device=DEVICE).manual_seed(3)
+    page = attention_page()
+    kv = torch.randn(KV_BLOCKS, page, 1, 2 * HEAD_DIM, generator=generator, device=DEVICE).bfloat16()
+    state = HopperFlashAttentionImpl.device_state(kv.device)
+    scale = HEAD_DIM**-0.5
+    lens = [300, page + 5, 0, 0]
+    rows, real_rows = len(lens), 2
+    table = torch.tensor([[3, 0], [1, 2], [0, 0], [0, 0]], dtype=torch.int32, device=DEVICE)
+    seq_lens = torch.tensor(lens, dtype=torch.int32, device=DEVICE)
+    q = (torch.randn(rows, QUERY_HEADS, HEAD_DIM, generator=generator, device=DEVICE) * 2).bfloat16()
+    out = torch.full((rows, QUERY_HEADS, HEAD_DIM), 7.0, dtype=torch.bfloat16, device=DEVICE)
+    decode_rows = AttentionStepBuffers(rows, torch.device(DEVICE)).row_counts[rows : rows + 1]
+
+    torch.ops.pear_rollout_hopper.split_decode_attention(
+        q, kv, table, seq_lens, decode_rows, out, state["part_o"], state["part_ml"], scale,
+        HopperFlashAttentionImpl.DECODE_CTAS, rows, 1, True,
+    )  # fmt: skip
+
+    torch.cuda.synchronize()
+    for i, length in enumerate(lens[:real_rows]):
+        context = kv[table[i, : -(-length // page)].long(), :, 0].reshape(-1, 2 * HEAD_DIM)[:length].double()
+        weights = torch.softmax(q[i].double() @ context[:, :HEAD_DIM].T * scale, -1)
+        torch.testing.assert_close(out[i].double(), weights @ context[:, HEAD_DIM:], rtol=0, atol=2e-2)
+    assert (out[real_rows:] == 7.0).all()
+
+
+class ScaledPartial:
+    """A stub sublayer that records its normed input rows and returns its rank's row-parallel partial of them: the rows
+    times the rank's scale."""
+
+    def __init__(self, rank: int) -> None:
+        self.rank = rank
+        self.inputs = []
+
+    def __call__(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        self.inputs.append(hidden_states)
+
+        return (hidden_states.float() * PARTIAL_SCALES[self.rank]).bfloat16()
+
+    @staticmethod
+    def partials(hidden_states: torch.Tensor) -> list[torch.Tensor]:
+        """Every rank's partial of the normed rows, in fp64."""
+        return [(hidden_states.float() * scale).bfloat16().double() for scale in PARTIAL_SCALES]
+
+
+class StreamBound:
+    """The error bound of an fp32 residual stream against fp64: each added sum of partials rounded to bf16 once, the
+    fp32 additions, against the terms' magnitudes."""
+
+    def __init__(self, start: torch.Tensor) -> None:
+        self.reduced = torch.zeros_like(start, dtype=torch.float64)
+        self.magnitude = start.double().abs()
+
+    def add(self, partials: list[torch.Tensor]) -> None:
+        """One all-reduce's partials (fp64), added into the stream."""
+        self.reduced += sum(partials).abs()
+        self.magnitude += sum(p.abs() for p in partials)
+
+    def holds(self, stream: torch.Tensor, reference: torch.Tensor) -> bool:
+        """Whether the stream is within the bound of the fp64 reference everywhere."""
+        bound = BF16_ROUNDING * self.reduced + FP32_ROUNDING * self.magnitude
+
+        return bool(((stream.double() - reference).abs() <= bound).all())
+
+
+def rms_reference(residual: torch.Tensor, gamma: torch.Tensor) -> torch.Tensor:
+    """The RMSNorm of the residual rows with Qwen3.5's 1 + w scale, in fp64."""
+    rows = residual.double()
+
+    return rows * torch.rsqrt(rows.pow(2).mean(-1, keepdim=True) + EPS) * (gamma.double() + NORM_BIAS)
+
+
+def four_rank_checks(rank: int, rendezvous: str) -> None:
+    """The fused all-reduce + add into the fp32 residual stream + RMSNorm on one of four ranks against fp64: the pair
+    of kernels, the op on each path, and the decoder layers' residual stream from the embedding to the final norm."""
     torch.cuda.set_device(rank)
     with set_current_vllm_config(VllmConfig()):
-        init_distributed_environment(TP, rank, f"tcp://{LOCALHOST}:{port}", rank)
+        init_distributed_environment(TP, rank, f"file://{rendezvous}", rank)
         initialize_model_parallel(tensor_model_parallel_size=TP)
     HopperExtension.load()
+    AllReduceNorm.register_op()
     ops = torch.ops.pear_rollout_hopper
     generator = torch.Generator(device=DEVICE).manual_seed(6)  # the same draws on every rank
     text_config = types.SimpleNamespace(hidden_size=HIDDEN)
     model = types.SimpleNamespace(config=types.SimpleNamespace(get_text_config=lambda: text_config))
-    DecodeAllReduce.create_workspace(model)
-    workspace = DecodeAllReduce.workspace
+    AllReduceNorm.create_workspace(model)
+    workspace = AllReduceNorm.workspace
     buffers = (
         int(workspace.uc_ptrs_dev),
         int(workspace.uc_ptr_local),
         int(workspace.mc_ptr),
-        DecodeAllReduce.flags,
+        AllReduceNorm.flags,
         int(workspace.rank),
     )
     gamma = (0.1 * torch.randn(HIDDEN, generator=generator, device=DEVICE)).bfloat16()
-    scale = gamma.double() + NORM_BIAS
 
-    # the bf16 residual: the reduced rows (fp32 sums over the ranks in rank order, rounded) added in bf16
-    for T in (1, 7, 64, 128):
-        residual = (3 * torch.randn(T, HIDDEN, generator=generator, device=DEVICE)).bfloat16()
+    # the pair up to the largest mixed-step graph: the reduced rows (fp32 sums over the ranks in rank order, rounded to
+    # bf16) added into the fp32 residual; a verify step's and the widest uniform decode step's rows among them
+    for T in (1, 7, 64, 128, VERIFY_ROWS, UNIFORM_DECODE_ROWS, HopperMixedStepGraphs.MAX_TOKENS):
+        residual = 3 * torch.randn(T, HIDDEN, generator=generator, device=DEVICE)
         partials = [torch.randn(T, HIDDEN, generator=generator, device=DEVICE).bfloat16() for _ in range(TP)]
-        want = (residual.float() + sum(p.float() for p in partials).bfloat16().float()).bfloat16()
-        norm_out = torch.empty_like(residual)
-        ops.ar_norm(partials[rank].clone(), residual, gamma, norm_out, *buffers, EPS, NORM_BIAS)
-        torch.cuda.synchronize()
-        assert torch.equal(residual, want)
-        rms = want.double() * torch.rsqrt(want.double().pow(2).mean(-1, keepdim=True) + EPS) * scale
-        torch.testing.assert_close(norm_out.double(), rms, rtol=1e-2, atol=1e-2)
+        want = residual + sum(p.float() for p in partials).bfloat16().float()
+        bound = StreamBound(residual)
+        bound.add([p.double() for p in partials])
+        reference = residual.double() + sum(p.double() for p in partials)
+        norm_out = torch.empty_like(partials[rank])
 
-    # a decode step's fp32 stream: the first layer starts it from the bf16 residual, which stays as it was
-    for T in (7, 64):
-        residual = (3 * torch.randn(T, HIDDEN, generator=generator, device=DEVICE)).bfloat16()
-        before = residual.clone()
-        stream = residual.float()
-        norm_out = torch.empty_like(residual)
-        for layer in range(3):
-            partials = [torch.randn(T, HIDDEN, generator=generator, device=DEVICE).bfloat16() for _ in range(TP)]
-            stream = stream + sum(p.float() for p in partials).bfloat16().float()
-            ops.ar_norm(
-                partials[rank].clone(), residual, gamma, norm_out, *buffers, EPS, NORM_BIAS, DecodeAllReduce.stream32,
-                layer == 0,
-            )  # fmt: skip
-            torch.cuda.synchronize()
-            assert torch.equal(DecodeAllReduce.stream32[:T], stream) and torch.equal(residual, before)
-            rms = stream.double() * torch.rsqrt(stream.double().pow(2).mean(-1, keepdim=True) + EPS) * scale
-            torch.testing.assert_close(norm_out.double(), rms, rtol=1e-2, atol=1e-2)
+        ops.ar_norm(partials[rank].clone(), residual, gamma, norm_out, *buffers, EPS, NORM_BIAS)
+
+        torch.cuda.synchronize()
+        assert torch.equal(residual, want) and bound.holds(residual, reference)
+        torch.testing.assert_close(norm_out.double(), rms_reference(want, gamma), rtol=BF16_ROUNDING, atol=NORM_ATOL)
+
+    # the decoder layers' op: up to the largest mixed-step graph the pair (a verify step's rows among them), above it
+    # vLLM's all-reduce (not in rank order) and the add + RMSNorm kernel; one bf16 rounding of the reduced rows either way
+    norm = types.SimpleNamespace(weight=gamma, variance_epsilon=EPS)
+    for T in (64, VERIFY_ROWS, HopperMixedStepGraphs.MAX_TOKENS, ABOVE_GRAPH_ROWS):
+        residual = 3 * torch.randn(T, HIDDEN, generator=generator, device=DEVICE)
+        partials = [torch.randn(T, HIDDEN, generator=generator, device=DEVICE).bfloat16() for _ in range(TP)]
+        bound = StreamBound(residual)
+        bound.add([p.double() for p in partials])
+        reference = residual.double() + sum(p.double() for p in partials)
+
+        x, new_residual = AllReduceNorm.apply(partials[rank].clone(), residual, norm)
+
+        torch.cuda.synchronize()
+        assert new_residual.dtype == torch.float32 and bound.holds(new_residual, reference)
+        torch.testing.assert_close(x.double(), rms_reference(new_residual, gamma), rtol=BF16_ROUNDING, atol=NORM_ATOL)
+
+    # the decoder layers keep the residual stream in fp32 from the embedding to the final norm, on either path: every
+    # sublayer's reduced partials added once rounded, the stream itself never
+    vllm_norm = VllmQwen3_5RMSNorm(HIDDEN, EPS).to(device=DEVICE, dtype=torch.bfloat16)
+    vllm_norm.weight.data.copy_(gamma)
+    for T in (64, ABOVE_GRAPH_ROWS):
+        sublayer = ScaledPartial(rank)
+        layer = types.SimpleNamespace(
+            layer_type="linear_attention",
+            input_layernorm=vllm_norm,
+            post_attention_layernorm=vllm_norm,
+            linear_attn=sublayer,
+            mlp=sublayer,
+        )
+        embedding = (3 * torch.randn(T, HIDDEN, generator=generator, device=DEVICE)).bfloat16()
+        hidden_states, residual = embedding, None
+
+        for _ in range(STREAM_LAYERS):
+            hidden_states, residual = HopperQwen3_5DecoderLayer.forward(layer, hidden_states, residual)
+            assert residual.dtype == torch.float32
+        x, residual = AllReduceNorm.apply(hidden_states, residual, vllm_norm)
+
+        torch.cuda.synchronize()
+        bound = StreamBound(embedding)
+        reference = embedding.double()
+        for rows in sublayer.inputs:
+            partials = ScaledPartial.partials(rows)
+            bound.add(partials)
+            reference = reference + sum(partials)
+        assert len(sublayer.inputs) == 2 * STREAM_LAYERS and bound.holds(residual, reference)
+        assert not torch.equal(residual, residual.bfloat16().float())  # the stream holds more than bf16's bits
+        torch.testing.assert_close(x.double(), rms_reference(residual, gamma), rtol=BF16_ROUNDING, atol=NORM_ATOL)
 
     destroy_model_parallel()
     destroy_distributed_environment()
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < TP, reason="the decode all-reduce runs over four GPUs")
-def test_the_decode_all_reduce_on_four_ranks():
-    torch.multiprocessing.spawn(four_rank_checks, args=(get_free_port(LOCALHOST)[0],), nprocs=TP)
+@pytest.mark.skipif(torch.cuda.device_count() < TP, reason="the fused all-reduce runs over four GPUs")
+def test_the_fused_all_reduces_on_four_ranks(tmp_path):
+    # the ranks meet at a file of the test's own: a free port picked beforehand can be taken by another process
+    # before rank 0 binds it
+    torch.multiprocessing.spawn(four_rank_checks, args=(str(tmp_path / "rendezvous"),), nprocs=TP)
+
+
+def test_the_add_rmsnorm_against_fp64():
+    HopperExtension.load()
+    generator = torch.Generator(device=DEVICE).manual_seed(7)
+    gamma = (0.1 * torch.randn(HIDDEN, generator=generator, device=DEVICE)).bfloat16()
+
+    for T in (1, ABOVE_GRAPH_ROWS):
+        reduced = torch.randn(T, HIDDEN, generator=generator, device=DEVICE).bfloat16()
+        residual = 3 * torch.randn(T, HIDDEN, generator=generator, device=DEVICE)
+        want = residual + reduced.float()
+        norm_out = torch.empty_like(reduced)
+
+        torch.ops.pear_rollout_hopper.add_rmsnorm(reduced, residual, gamma, norm_out, EPS, NORM_BIAS)
+
+        torch.cuda.synchronize()
+        assert torch.equal(residual, want)
+        torch.testing.assert_close(norm_out.double(), rms_reference(want, gamma), rtol=BF16_ROUNDING, atol=NORM_ATOL)
 
 
 def test_the_sampler_draws_from_the_softmax(monkeypatch):
@@ -383,10 +642,9 @@ def test_the_sampler_draws_from_the_softmax(monkeypatch):
     flat = torch.randn(SAMPLER_ROWS, VOCAB, generator=generator, device=DEVICE) * 2
 
     for logits in (peaked, flat, peaked[:1]):
-        result = HopperSampler.sample(logits, temperature, MAX_LOGPROBS)
-        tensors = result.logprobs_tensors
+        sampled, tensors, nonfinite = HopperSampler.draw_rows(logits, temperature[: len(logits)], MAX_LOGPROBS)
         ids, logprobs, ranks = tensors.logprob_token_ids, tensors.logprobs, tensors.selected_token_ranks
-        sampled = result.sampled_token_ids[:, 0].long()
+        assert sampled.dtype == torch.int64 and (nonfinite == 0).all()
         lp = (logits / temperature[: len(logits), None]).log_softmax(-1)
         top_lp, top_ids = lp.topk(MAX_LOGPROBS, -1)
         sampled_lp = lp.gather(1, sampled[:, None])
@@ -402,8 +660,71 @@ def test_the_sampler_draws_from_the_softmax(monkeypatch):
     logits[:, : len(probs)] = probs.log()
     counts = torch.zeros(len(probs), device=DEVICE)
     for _ in range(DRAWS):
-        sampled = HopperSampler.sample(logits, torch.ones(256, device=DEVICE), MAX_LOGPROBS).sampled_token_ids[:, 0]
+        sampled, _, _ = HopperSampler.draw_rows(logits, torch.ones(256, device=DEVICE), MAX_LOGPROBS)
         assert (sampled < len(probs)).all()
         counts += torch.bincount(sampled.long(), minlength=len(probs)).float()
     draws = 256 * DRAWS
     assert ((counts / draws - probs).abs() < 4 * (probs * (1 - probs) / draws).sqrt()).all()
+
+
+def test_the_sampler_raises_a_refused_launch_at_the_call():
+    HopperExtension.load()
+    logits = torch.zeros(TOO_MANY_ROWS, SHORT_VOCAB, device=DEVICE)
+    workspace = torch.zeros(TOO_MANY_ROWS * ROW_RECORD_BYTES, dtype=torch.uint8, device=DEVICE)
+    sampled = torch.full((TOO_MANY_ROWS,), UNWRITTEN, device=DEVICE)
+    ids = torch.full((TOO_MANY_ROWS, MAX_LOGPROBS + 1), UNWRITTEN, dtype=torch.int32, device=DEVICE)
+    logprobs = torch.empty(TOO_MANY_ROWS, MAX_LOGPROBS + 1, device=DEVICE)
+    ranks = torch.full((TOO_MANY_ROWS,), UNWRITTEN, device=DEVICE)
+    nonfinite = torch.full((TOO_MANY_ROWS,), UNWRITTEN, dtype=torch.int32, device=DEVICE)
+
+    # the first pass takes a grid row per logits row: the GPU refuses its launch, and the call raises
+    with pytest.raises(RuntimeError, match=REFUSED_LAUNCH):
+        torch.ops.pear_rollout_hopper.fused_sample(
+            logits,
+            torch.ones(TOO_MANY_ROWS, device=DEVICE),
+            SAMPLER_SEED,
+            0,
+            MAX_LOGPROBS,
+            workspace,
+            sampled,
+            ids,
+            logprobs,
+            ranks,
+            nonfinite,
+        )
+
+    # no later pass ran over the unwritten records, and no error is left for a later launch or synchronize
+    assert (sampled == UNWRITTEN).all() and (ids == UNWRITTEN).all() and (ranks == UNWRITTEN).all()
+    assert (nonfinite == UNWRITTEN).all()
+
+
+@pytest.mark.parametrize("kind", NonfiniteRows.KINDS)
+def test_the_sampler_counts_nan_and_inf_logits_and_samples_the_other_rows_as_vllm(monkeypatch, kind):
+    HopperExtension.load()
+    monkeypatch.setattr(HopperSampler, "seed", SAMPLER_SEED)
+    monkeypatch.setattr(HopperSampler, "calls", 0)
+    generator = torch.Generator(device=DEVICE).manual_seed(6)
+    # a finite row, then the row of the kind, last in the logits' allocation
+    logits = torch.stack([NonfiniteRows.row("finite", VOCAB, generator), NonfiniteRows.row(kind, VOCAB, generator)])
+    temperature = torch.full((len(logits),), NONFINITE_TEMPERATURE, device=DEVICE)
+
+    sampled, tensors, nonfinite = HopperSampler.draw_rows(logits, temperature, MAX_LOGPROBS)
+
+    # every row's token inside the vocabulary (the next step's input), the corrupted row's logits counted
+    count = NonfiniteRows.count(kind, VOCAB)
+    assert ((sampled >= 0) & (sampled < VOCAB)).all()
+    assert nonfinite.tolist() == [0, count]
+
+    # the rows a step samples: a token of a finite logit, vLLM's top-K, a rank within an fp32 step of vLLM's
+    sampled_rows = 1 if kind in NonfiniteRows.CORRUPTED_KINDS else len(logits)
+    processed = logits[:sampled_rows] / NONFINITE_TEMPERATURE
+    tokens = sampled[:sampled_rows]
+    want = compute_topk_scores(processed, MAX_LOGPROBS, tokens)
+    assert torch.isfinite(processed.gather(1, tokens[:, None])).all()
+    assert torch.equal(tensors.logprob_token_ids[:sampled_rows].long(), want.logprob_token_ids)
+    torch.testing.assert_close(tensors.logprobs[:sampled_rows], want.logprobs, rtol=0, atol=1e-4)
+    assert ((tensors.selected_token_ranks[:sampled_rows] - want.selected_token_ranks).abs() <= 1).all()
+
+    # the step's output raises on the corrupted row as it reaches the host, naming the step, the kernel and the row
+    want_rows = [(1, NONFINITE_REQUESTS[1], count)] if count else []
+    NonfiniteRows.assert_step_output(HopperSampler.KERNEL, nonfinite, NONFINITE_REQUESTS, want_rows)

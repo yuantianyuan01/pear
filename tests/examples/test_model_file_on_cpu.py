@@ -1,12 +1,29 @@
 import subprocess
 
 import pytest
+from omegaconf import OmegaConf
 
 from repository import REPO
+from verl.workers.rollout.vllm_rollout.utils import build_cli_args_from_config
+from vllm_serve import ServeCommandLine
 
 MODEL_FILE = REPO / "examples/models/qwen3_8_27b_pear/qwen3_8_27b.sh"
 # what a recipe sets before it sources the file
 SETTINGS = "MODEL=/model RUN=/run MAX_MODEL_LEN=260096"
+# the configs whose engine arguments every replica of a training takes
+REPLICA_CONFIGS = (REPO / "pear/configs/base.yaml", REPO / "pear/models/qwen3_5/config.yaml")
+# the engine settings these configs pin where vLLM's default differs
+PINNED_FIELDS = (
+    "prefix_cache_retention_interval",
+    "enable_extensible_kv_cache",
+    "mm_device_do_normalize",
+    "numa_bind",
+)
+# a recipe's work directory, which holds the drafter's weights by default, and the drafter's directory a recipe leaves
+# empty
+DRAFTER_SETTINGS = "WORK_DIR=/work DRAFT_MODEL="
+SPECULATIVE_CONFIG = "actor_rollout_ref.rollout.engine_kwargs.vllm.speculative_config"
+ROLLOUT_ARGUMENTS = 'printf "%s\\n" "${MODEL_ROLLOUT_ARGS[@]}"'  # the replicas' arguments, one per line
 
 
 def sourced(gpu: str, command: str, settings: str = "") -> subprocess.CompletedProcess:
@@ -48,3 +65,42 @@ def test_an_unknown_gpu_ends_the_recipe():
 
     assert process.returncode == 1
     assert process.stdout == "unknown GPU a100 (gb300 | h100 | b200 | b200_colocated)\n"
+
+
+@pytest.mark.parametrize("gpu", ["gb300", "h100"])
+def test_the_general_evaluation_s_servers_take_the_training_replicas_engine_settings(gpu):
+    # the replicas' engine arguments of base.yaml and the family's config, as verl writes them on their command line
+    engine_kwargs = {}
+    for config in REPLICA_CONFIGS:
+        rollout = OmegaConf.to_container(OmegaConf.load(config))["actor_rollout_ref"]["rollout"]
+        engine_kwargs.update(rollout["engine_kwargs"]["vllm"])
+    server_args = sourced(gpu, 'printf "%s\\n" "${MODEL_SERVER_ARGS[@]}"').stdout.splitlines()
+
+    replica = ServeCommandLine.values(build_cli_args_from_config(engine_kwargs), PINNED_FIELDS)
+    server = ServeCommandLine.values(server_args, PINNED_FIELDS)
+
+    # every boundary's state kept, the KV cache from vLLM's estimate, the pixels normalized on the CPU, no NUMA binding
+    assert server == replica == dict(zip(PINNED_FIELDS, (None, False, False, False), strict=True))
+
+
+@pytest.mark.parametrize("gpu", ["gb300", "h100"])
+def test_speculative_tokens_give_the_replicas_the_model_s_mtp_layer(gpu):
+    plain = sourced(gpu, ROLLOUT_ARGUMENTS).stdout.splitlines()
+    process = sourced(gpu, ROLLOUT_ARGUMENTS, f"{DRAFTER_SETTINGS} SPECULATIVE_TOKENS=3")
+
+    # verl's switch of the replicas' speculative decoding alone (the actor keeps no MTP layer), the family's MTP method,
+    # the tokens and the drafter's weights, the base model's
+    assert [argument for argument in process.stdout.splitlines() if argument not in plain] == [
+        "actor_rollout_ref.model.mtp.enable_rollout=true",
+        "actor_rollout_ref.model.mtp.method=pear_mtp",
+        "actor_rollout_ref.model.mtp.num_speculative_tokens=3",
+        f"+{SPECULATIVE_CONFIG}={{model: /work/models/Qwen3.8-27B}}",
+    ]
+
+
+def test_the_drafter_s_weights_the_recipe_set_win():
+    settings = "WORK_DIR=/work SPECULATIVE_TOKENS=3 DRAFT_MODEL=/draft"
+
+    arguments = sourced("gb300", ROLLOUT_ARGUMENTS, settings).stdout.splitlines()
+
+    assert f"+{SPECULATIVE_CONFIG}={{model: /draft}}" in arguments
