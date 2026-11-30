@@ -94,26 +94,33 @@ class KVCacheMemory:
 
     @classmethod
     def install(cls) -> None:
-        """Allocate the KV cache tensors of the engine this process builds under TAG."""
+        """Allocate the KV cache tensors of the engine this process builds under TAG (vLLM V2 model runner)."""
         from vllm.device_allocator.cumem import CuMemAllocator
-        from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-        vllm_allocate_kv_cache_tensors = GPUModelRunner._allocate_kv_cache_tensors
+        vllm_initialize_kv_cache = GPUModelRunner.initialize_kv_cache
 
-        def _allocate_kv_cache_tensors(runner, kv_cache_config):
-            allocator = CuMemAllocator.get_instance()
-            # the minimal KV cache of the memory profiling is allocated outside the tagged pools and freed after it
-            if allocator.current_tag != cls.VLLM_TAG:
-                return vllm_allocate_kv_cache_tensors(runner, kv_cache_config)
+        def initialize_kv_cache(
+            runner,
+            kv_cache_config,
+            is_profiling: bool = False,
+            kv_cache_allocation_context=None,
+            extensible: bool = False,
+        ) -> None:
+            if not is_profiling:
+                kv_cache_allocation_context = CuMemAllocator.get_instance().use_memory_pool(tag=cls.TAG)
+            vllm_initialize_kv_cache(
+                runner,
+                kv_cache_config,
+                is_profiling=is_profiling,
+                kv_cache_allocation_context=kv_cache_allocation_context,
+                extensible=extensible,
+            )
+            if not is_profiling:
+                # distinct underlying buffers (layers may share views), which restore() zeroes in place
+                runner.pear_kv_cache_tensors = list({t.data_ptr(): t for t in runner.kv_caches}.values())
 
-            with allocator.use_memory_pool(tag=cls.TAG):
-                kv_cache_raw_tensors = vllm_allocate_kv_cache_tensors(runner, kv_cache_config)
-            # the distinct buffers (layers may share one), which a restore zeroes as vLLM allocated them
-            runner.pear_kv_cache_tensors = list({id(t): t for t in kv_cache_raw_tensors.values()}.values())
-
-            return kv_cache_raw_tensors
-
-        GPUModelRunner._allocate_kv_cache_tensors = _allocate_kv_cache_tensors
+        GPUModelRunner.initialize_kv_cache = initialize_kv_cache
 
     @classmethod
     def discard(cls) -> int:
