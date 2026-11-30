@@ -111,6 +111,13 @@ configure_b200_colocated() {
     TOK_PER_GPU=$(((MAX_MODEL_LEN + SP - 1) / SP))
     COLOCATED_MEMORY=0.84
   fi
+  if [ -n "${SP_OVERRIDE:-}" ]; then
+    SP=$SP_OVERRIDE
+    TOK_PER_GPU=$(((MAX_MODEL_LEN + SP - 1) / SP))
+  fi
+  if [ -n "${COLOCATED_MEMORY_OVERRIDE:-}" ]; then
+    COLOCATED_MEMORY=$COLOCATED_MEMORY_OVERRIDE
+  fi
   COLOCATE_ARGS=(
     actor_rollout_ref.hybrid_engine=true
     trainer.v1.trainer_mode=colocate_async

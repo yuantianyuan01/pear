@@ -28,7 +28,6 @@ if GATE:
     import traceback
 
     FLUSH = int(os.environ["RU_RENDER_FLUSH"])  # extra captures after skipped renders
-    KIT_THREADS = int(os.environ.get("RU_KIT_THREADS", "4"))  # cap Kit/TBB/USD threads per proc
     BASE_POSE = os.path.join(os.path.dirname(GATE), "base_pose.json")
     BASE_LINK = "panda_link0"
     counts = [0, 0]
@@ -107,20 +106,6 @@ if GATE:
 
         @functools.wraps(init)
         def __init__(self, *args, **kwargs):
-            # SimulationApp defaults limit_cpu_threads=32, which oversubscribes cores and worsens driver init latency
-            # when dozens of Kit processes coexist on one node; cap it via RU_KIT_THREADS.
-            if args:
-                launch_config = dict(args[0]) if args[0] is not None else {}
-                launch_config["limit_cpu_threads"] = min(
-                    int(launch_config.get("limit_cpu_threads", KIT_THREADS)), KIT_THREADS
-                )
-                args = (launch_config, *args[1:])
-            else:
-                launch_config = dict(kwargs.get("launch_config") or {})
-                launch_config["limit_cpu_threads"] = min(
-                    int(launch_config.get("limit_cpu_threads", KIT_THREADS)), KIT_THREADS
-                )
-                kwargs["launch_config"] = launch_config
             init(self, *args, **kwargs)
             for name, patch in LATE.items():
                 if name in sys.modules:

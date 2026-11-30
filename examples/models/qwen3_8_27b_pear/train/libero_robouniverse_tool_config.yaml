@@ -16,6 +16,8 @@ tools:
       type: native
       env_class: pear.envs.robouniverse.env.RoboUniverseFrankaEnv  # the robot: its facts and its simulator
       server_n: ${oc.env:ROBOUNIVERSE_SERVER_N}  # a GPU of a simulator machine each (the recipe's SIM_NNODES)
+      # >0 when RoboUniverse servers share colocated trainer/rollout GPUs (GPUs per node; 0: dedicated sim nodes)
+      colocated_gpus: ${oc.env:ROBOUNIVERSE_COLOCATED_GPUS,0}
       # a server's processes, an episode each: 6 a GPU keeps Kit gpu.foundation init ~110-190s (< 240/300s task timeout)
       processes_per_gpu: ${oc.env:ROBOUNIVERSE_PROCESSES_PER_GPU,6}
       # the opens a server runs at once: a machine opens 8 at most, so 1 a server of a machine of 8 GPUs

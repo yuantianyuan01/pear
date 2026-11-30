@@ -68,9 +68,31 @@ configure_gpu_machine() {
     RESOURCES="{\"trainer\": $((GPU_N / 2)), \"rollout\": $((GPU_N / 2)), \"libero\": $LIBERO_SERVERS_PER_NODE}"
   fi
   # one machine whose every GPU trains and generates (trainer_mode colocate_async): the replicas are the actor's, so
-  # the label rollout only places TransferQueue's storage units (a recipe's TQ_NODE_RESOURCE)
+  # the label rollout only places TransferQueue's storage units (a recipe's TQ_NODE_RESOURCE). When
+  # ROBOUNIVERSE_COLOCATED=true, also expose per-GPU robouniverse_gpu<0..N-1> slots (num_gpus=0 on the sim servers) so
+  # RoboUniverse Kit processes can share the colocated GPUs without fighting trainer/rollout Ray GPU slots.
   if [ "$ROLE" = colocated ]; then
-    RESOURCES="{\"trainer\": $GPU_N, \"rollout\": $GPU_N, \"libero\": $LIBERO_SERVERS_PER_NODE}"
+    if [ "${ROBOUNIVERSE_COLOCATED:-false}" = true ]; then
+      local gpu_slots="" g path
+      ROBOUNIVERSE_ROOT=$(readlink -f "${ROBOUNIVERSE_ROOT:?the RoboUniverse data root}")
+      export ROBOUNIVERSE_ROOT
+      export ROBOUNIVERSE_PYTHON=${ROBOUNIVERSE_PYTHON:?the Python of the robouni environment}
+      export ROBOUNIVERSE_LOCAL_DIR=${ROBOUNIVERSE_LOCAL_DIR:-/dev/shm/${USER:-$(id -un)}/pear/robouniverse_sim}
+      for path in "$ROBOUNIVERSE_PYTHON" "$ROBOUNIVERSE_ROOT/dataset/catalog.csv" "$ROBOUNIVERSE_ROOT/asset_cache" \
+        "$ROBOUNIVERSE_ROOT/b1/notes_v3" "$ROBOUNIVERSE_ROOT/tools/kit_seed/cache"; do
+        if [ ! -e "$path" ]; then
+          echo "$path is missing"
+          exit 1
+        fi
+      done
+      mkdir -p "$ROBOUNIVERSE_LOCAL_DIR"
+      for ((g = 0; g < GPU_N; g++)); do
+        gpu_slots+=", \"robouniverse_gpu$g\": 1"
+      done
+      RESOURCES="{\"trainer\": $GPU_N, \"rollout\": $GPU_N, \"libero\": $LIBERO_SERVERS_PER_NODE, \"robouniverse\": $GPU_N$gpu_slots}"
+    else
+      RESOURCES="{\"trainer\": $GPU_N, \"rollout\": $GPU_N, \"libero\": $LIBERO_SERVERS_PER_NODE}"
+    fi
   fi
   # Ray's workers bind ports 10002-19999 by default, which the ephemeral range can cover: a port picked with bind(0),
   # as verl's TCPStore master port, could then go to a worker that starts before the store binds it.

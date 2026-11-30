@@ -24,12 +24,12 @@ class RoboUniverseProcesses:
     # the frames the gate renders before a rendered capture that follows skipped ones: they clear RTX's temporal
     # history (the gated screen's oracle verdicts and steps matched the native's on 10 tasks with 2)
     RENDER_FLUSH = 2
-    KIT_THREAD_N = 4  # Kit/TBB/USD/OpenBLAS threads per proc: avoids oversubscribing 180 cores across 48 Kit procs
-    USD_THREAD_N = 4  # a process's OpenUSD (pxr.Work) threads: unset, one a core of the machine
+    USD_THREAD_N = 8  # a process's OpenUSD (pxr.Work) threads: unset, one a core of the machine
     OMP_THREAD_N = 4
     # the variables of the server's environment a process goes without: the proxies (a task never reaches the
-    # network: its assets come from the cache) and the GPU Ray gave the server (a task gives Kit its GPU by its NVML
-    # index, ROBOUNIVERSE_GPU, among all of the machine's)
+    # network: its assets come from the cache), CUDA_HOME (a colocated GPU machine exports verl's cu13 toolkit), and
+    # the GPU Ray gave the server (a task gives Kit its GPU by its NVML index, ROBOUNIVERSE_GPU, among all of the
+    # machine's)
     DROPPED_VARIABLES = (
         "ALL_PROXY",
         "all_proxy",
@@ -39,6 +39,7 @@ class RoboUniverseProcesses:
         "https_proxy",
         "NO_PROXY",
         "no_proxy",
+        "CUDA_HOME",
         "CUDA_VISIBLE_DEVICES",
     )
 
@@ -103,7 +104,6 @@ class RoboUniverseProcesses:
                 "OMP_NUM_THREADS": str(self.OMP_THREAD_N),
                 "RU_RENDER_GATE": str(process_dir / "render_gate"),
                 "RU_RENDER_FLUSH": str(self.RENDER_FLUSH),
-                "RU_KIT_THREADS": str(self.KIT_THREAD_N),
                 "ROBOUNIVERSE_ROOT": str(self.root),
                 "ROBOUNIVERSE_GPU": str(gpu),
                 "ROBOUNIVERSE_PROCESS_DIR": str(process_dir),

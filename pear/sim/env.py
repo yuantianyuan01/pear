@@ -94,6 +94,17 @@ class BaseEnv(ABC):
         return int(config["server_n"])
 
     @classmethod
+    def server_resources(cls, config: dict[str, Any], index: int) -> dict[str, Any]:
+        """Ray actor resource options for server ``index`` (by default ``SERVER_RESOURCES``)."""
+        return cls.SERVER_RESOURCES
+
+    @classmethod
+    def server_gpu_ids(cls, config: dict[str, Any], index: int) -> list[int] | None:
+        """Explicit NVML GPU indices for server ``index`` when it shares GPUs without claiming Ray ``num_gpus``
+        (None: use ``ray.get_gpu_ids()``)."""
+        return None
+
+    @classmethod
     def session_cap(cls, config: dict[str, Any]) -> int | None:
         """Returns how many of a run's sessions the servers of the tool config ``config`` take at once (by default
         None: the family sets no cap)."""

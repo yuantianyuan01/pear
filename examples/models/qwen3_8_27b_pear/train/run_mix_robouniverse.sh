@@ -61,6 +61,8 @@ ROBOUNIVERSE_PROCESSES_PER_GPU=${ROBOUNIVERSE_PROCESSES_PER_GPU:-}
 ROBOUNIVERSE_OPENS_PER_SERVER=${ROBOUNIVERSE_OPENS_PER_SERVER:-}
 ROBOUNIVERSE_EPISODES_PER_PROCESS=${ROBOUNIVERSE_EPISODES_PER_PROCESS:-}
 ROBOUNIVERSE_PROCESSES_PER_CASE=${ROBOUNIVERSE_PROCESSES_PER_CASE:-}
+# >0 when RoboUniverse servers colocate on trainer/rollout GPUs (GPUs per node; unset/0: dedicated robouniverse nodes)
+ROBOUNIVERSE_COLOCATED_GPUS=${ROBOUNIVERSE_COLOCATED_GPUS:-}
 # rotating warm working-set window for RoboUniverse (keeps W active cases warm across groups for K uses each, so all
 # N trajectories of a group run in parallel like LIBERO while amortizing cold Kit opens by ~K x); empty size derives
 # max(1, total_procs / N - SIM_NNODES) to leave cold buffer headroom for zero-wait rotation
@@ -236,6 +238,9 @@ if [ -n "$ROBOUNIVERSE_EPISODES_PER_PROCESS" ]; then
 fi
 if [ -n "$ROBOUNIVERSE_PROCESSES_PER_CASE" ]; then
   RAY_ARGS+=("$ENV_VAR.ROBOUNIVERSE_PROCESSES_PER_CASE='$ROBOUNIVERSE_PROCESSES_PER_CASE'")
+fi
+if [ -n "$ROBOUNIVERSE_COLOCATED_GPUS" ]; then
+  RAY_ARGS+=("$ENV_VAR.ROBOUNIVERSE_COLOCATED_GPUS='$ROBOUNIVERSE_COLOCATED_GPUS'")
 fi
 
 # ---- launch ----

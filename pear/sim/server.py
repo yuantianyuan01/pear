@@ -41,7 +41,7 @@ class Server:
     FAILED_EXIT_STATUS = 1  # the exit status of a server when a process's daemon failed: Ray starts it again
     LOG_FILE_NAME = "server.log"  # the server's own log, next to its processes'
 
-    def __init__(self, env_class: type[BaseEnv], config: dict) -> None:
+    def __init__(self, env_class: type[BaseEnv], config: dict, gpu_ids: list[int] | None = None) -> None:
         self.env_class = env_class  # Ray passes it by its module and name: the family's packages are present here
         self.name = host_pid()  # the run's servers share a log_dir: host and pid name it
         self.log_dir = Path(str(config["log_dir"])) / self.name  # its own log and its processes'
@@ -50,7 +50,8 @@ class Server:
         # the processes, their states and the episode of each stateful one in use: each process's daemon (a thread)
         # keeps it running (starts it, releases it once past its start and, once it ended and nothing uses it, starts it
         # again); the calls acquire idle ones and release them, or restart them; every change under state_condition
-        context = ServerContext(config, self.log_dir, [int(gpu) for gpu in ray.get_gpu_ids()], self.log)
+        resolved_gpus = list(gpu_ids) if gpu_ids is not None else [int(gpu) for gpu in ray.get_gpu_ids()]
+        context = ServerContext(config, self.log_dir, resolved_gpus, self.log)
         self.processes, max_concurrent_start_n = env_class.setup_env(context)
         self.states = [ProcessState.UNAVAILABLE] * len(self.processes)
         self.episode_uids: list[str | None] = [None] * len(self.processes)
@@ -311,8 +312,13 @@ class ServerPool:
 
     def __init__(self, env_class: type[BaseEnv], config: dict, server_n: int) -> None:
         # Ray starts a server that went away again, wherever it finds the resources
-        server_class = ray.remote(Server).options(max_restarts=self.SERVER_MAX_RESTARTS, **env_class.SERVER_RESOURCES)
-        self.servers = [server_class.remote(env_class, config) for _ in range(server_n)]
+        server_base = ray.remote(Server)
+        self.servers = [
+            server_base.options(
+                max_restarts=self.SERVER_MAX_RESTARTS, **env_class.server_resources(config, idx)
+            ).remote(env_class, config, env_class.server_gpu_ids(config, idx))
+            for idx in range(server_n)
+        ]
         self.free_servers: asyncio.Queue[ActorHandle] = asyncio.Queue()
         # Affinity-keyed scheduling (used by acquire_for / release_for when the env sets process_affinity_key)
         self.max_per_key = env_class.max_processes_per_key(config)

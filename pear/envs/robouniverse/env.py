@@ -153,6 +153,22 @@ class RoboUniverseFrankaEnv(StatefulEnv):
         return int(config["server_n"]) * int(config["processes_per_gpu"])
 
     @classmethod
+    def server_resources(cls, config: dict[str, Any], index: int) -> dict[str, Any]:
+        # When colocated on trainer/rollout GPUs (colocated_gpus > 0), claim a per-GPU custom slot without num_gpus so
+        # each GPU hosts exactly one RoboUniverse server alongside the hybrid actor/rollout workers.
+        colocated_gpus = int(config["colocated_gpus"]) if "colocated_gpus" in config else 0
+        if colocated_gpus > 0:
+            return {"num_cpus": 0, "num_gpus": 0, "resources": {f"robouniverse_gpu{index % colocated_gpus}": 1}}
+        return cls.SERVER_RESOURCES
+
+    @classmethod
+    def server_gpu_ids(cls, config: dict[str, Any], index: int) -> list[int] | None:
+        colocated_gpus = int(config["colocated_gpus"]) if "colocated_gpus" in config else 0
+        if colocated_gpus > 0:
+            return [index % colocated_gpus]
+        return None
+
+    @classmethod
     def max_concurrent_open_n(cls, config: dict[str, Any]) -> int:
         # a machine opens 8 tasks at once at most: 24 at once overloaded a 180-core machine (load 500-600) and tripped
         # tasks' own 180 s init timeouts
