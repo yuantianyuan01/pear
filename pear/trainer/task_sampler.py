@@ -203,6 +203,25 @@ class TaskSampler:
                 slot["consec_fails"] = 0
             break
 
+    def record_failure(self, row_index: int) -> None:
+        """Counts a rollout-failed group (e.g. broken sim case / unusable camera) toward early warm-window retirement
+        without altering task success-rate counts."""
+        if not (0 <= row_index < len(self.row_family_ids)):
+            return
+        family_id = int(self.row_family_ids[row_index])
+        if family_id not in self._warm_windows:
+            return
+        cfg = self._warm_window_configs[family_id]
+        if cfg["max_consec_fails"] <= 0:
+            return
+        for slot_idx, slot in enumerate(self._warm_windows[family_id]["slots"]):
+            if slot["row"] != row_index:
+                continue
+            slot["consec_fails"] += 1
+            if slot["consec_fails"] >= cfg["max_consec_fails"]:
+                self._replace_window_slot(family_id, slot_idx)
+            break
+
     def decay(self) -> None:
         """Ages the counted outcomes by a step of the policy."""
         self.counts *= self.decay_factor

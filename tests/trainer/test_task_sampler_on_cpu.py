@@ -709,3 +709,22 @@ def test_warm_window_deferred_commit_never_burns_or_rotates_skipped_draws():
     assert committed[:3] == committed[3:6]
     assert len(set(committed[:3])) == 3
     assert sampler._warm_windows[fid]["rotations"] == 3
+
+
+def test_warm_window_record_failure_retires_broken_row_without_corrupting_counts():
+    pool = {"arm_a": (ARM, "CatA", 50), "table_a": (TABLE, "SuiteA", 10)}
+    sampler = _sampler(
+        pool,
+        adapted_families=[ARM, TABLE],
+        pool_families=True,
+        warm_windows=[{"env_class": ARM, "size": 2, "uses": 8, "max_consec_fails": 2, "retire_on_all_pass": True}],
+    )
+    fid = sampler.families.index(ARM)
+    row0 = next(r for r in sampler.draw(20) if sampler.row_family_ids[r] == fid)
+    counts_before = sampler.counts.copy()
+
+    sampler.record_failure(row0)
+    assert row0 in {s["row"] for s in sampler._warm_windows[fid]["slots"]}
+    sampler.record_failure(row0)
+    assert row0 not in {s["row"] for s in sampler._warm_windows[fid]["slots"]}
+    assert np.array_equal(sampler.counts, counts_before)

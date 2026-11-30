@@ -103,6 +103,8 @@ def _trainer(max_inflight_sessions: int | None = None) -> SimpleNamespace:
             max_inflight_sessions=max_inflight_sessions, is_stale=lambda global_steps, prompt_global_steps: False
         ),
         _reissue_queue=[],
+        _next_prompt=None,
+        task_sampler=None,
         progress_tracker="the launch's progress tracker",
         INFLIGHT_PROMPT_STATUSES=PearTrainer.INFLIGHT_PROMPT_STATUSES,
         _tool_selections=PearTrainer._tool_selections,
@@ -216,35 +218,67 @@ def _row(uid: str, tool_selection: list[str] | None) -> TensorDict:
     )
 
 
-def test_refill_skips_the_rows_of_a_tool_at_its_cap():
-    # room for 3 groups of 2 sessions, 3 sessions of the capped tool: its second row does not fit and is skipped, the
-    # rows of no capped tool fill the rest
+def test_refill_holds_prompt_of_capped_tool_at_head_of_line_without_skipping():
+    # room for 3 groups of 2 sessions, 3 sessions of the capped tool: its first row fits, its second row does not fit
+    # and is held at the head of the line without drawing or dispatching later uncapped rows ahead of it
     trainer = _trainer(max_inflight_sessions=16)
     rows = iter([_row("sim1", ["sim"]), _row("sim2", ["sim"]), _row("plain1", None), _row("other1", ["other"])])
     trainer._fetch_one_gen_batch = lambda: next(rows)
     submitted = []
     trainer._submit_batch_to_rollout = lambda batch: submitted.append(batch) or len(batch)
 
-    assert PearTrainer._add_prompts_to_generate(trainer, 3, free_sessions_by_tool={"sim": 3}) == 3
-    assert [list(batch["uid"]) for batch in submitted] == [["sim1", "plain1", "other1"]]
+    assert PearTrainer._add_prompts_to_generate(trainer, 3, free_sessions_by_tool={"sim": 3}) == 1
+    assert [list(batch["uid"]) for batch in submitted] == [["sim1"]]
     assert int(submitted[0]["global_steps"]) == 7
+    assert trainer._next_prompt is not None and list(trainer._next_prompt["uid"]) == ["sim2"]
+
+    # still no room for sim: nothing submitted and no extra row fetched from the sampler
+    assert PearTrainer._add_prompts_to_generate(trainer, 3, free_sessions_by_tool={"sim": 0}) == 0
+    assert len(submitted) == 1 and list(trainer._next_prompt["uid"]) == ["sim2"]
+
+    # once sim frees room for 1 group, the held sim2 goes first and the following uncapped rows follow in exact order
+    assert PearTrainer._add_prompts_to_generate(trainer, 3, free_sessions_by_tool={"sim": 2}) == 3
+    assert [list(batch["uid"]) for batch in submitted] == [["sim1"], ["sim2", "plain1", "other1"]]
+    assert trainer._next_prompt is None
 
 
-def test_refill_skips_at_most_as_many_rows_as_groups_asked_for():
-    # every row selects the tool, which has no room: the refill skips 2 rows for its 2 groups and sends none, the next
-    # refill goes on
-    trainer = _trainer(max_inflight_sessions=16)
-    fetched_uids = []
+def test_refill_preserves_exact_sampler_ratio_under_asymmetric_tool_caps():
+    # Simulate a slow capped tool (cap=4 sessions = 2 groups) alongside an uncapped fast tool across many refill ticks:
+    # every sampled prompt must be dispatched 1:1 in order with zero rejection-sampling bias toward the fast tool.
+    trainer = _trainer(max_inflight_sessions=32)
+    # Infinite 65% slow, 35% fast stream
+    cycle = ["slow"] * 13 + ["fast"] * 7
+    fetched = 0
 
-    def fetch_one_gen_batch():
-        fetched_uids.append(f"sim{len(fetched_uids)}")
-        return _row(fetched_uids[-1], ["sim"])
+    def fetch():
+        nonlocal fetched
+        kind = cycle[fetched % len(cycle)]
+        row = _row(f"{kind}-{fetched}", [kind])
+        fetched += 1
+        return row
 
-    trainer._fetch_one_gen_batch = fetch_one_gen_batch
-    trainer._submit_batch_to_rollout = MagicMock()
+    trainer._fetch_one_gen_batch = fetch
+    dispatched = []
 
-    assert PearTrainer._add_prompts_to_generate(trainer, 2, free_sessions_by_tool={"sim": 0}) == 0
-    assert fetched_uids == ["sim0", "sim1"] and trainer._submit_batch_to_rollout.call_count == 0
+    def submit(batch):
+        dispatched.extend(list(batch["uid"]))
+        return len(batch)
+
+    trainer._submit_batch_to_rollout = submit
+    inflight_slow = 0
+    while len(dispatched) < 100:
+        free_slow = 4 - inflight_slow
+        sent = PearTrainer._add_prompts_to_generate(
+            trainer, 16, free_sessions_by_tool={"slow": free_slow, "fast": 100}
+        )
+        for uid in dispatched[-sent:] if sent else []:
+            if uid.startswith("slow-"):
+                inflight_slow += 2
+        # Complete one slow group each tick so the slow cap is constantly binding
+        inflight_slow = max(0, inflight_slow - 2)
+
+    expected = [f"{cycle[i % len(cycle)]}-{i}" for i in range(len(dispatched))]
+    assert dispatched == expected
 
 
 def test_a_restored_group_whose_tool_has_no_room_keeps_its_place_in_the_queue(monkeypatch):

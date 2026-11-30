@@ -147,6 +147,7 @@ class PearTrainerMixin(SessionCapMixin):
     # with task_sampling.enable, built with the dataset (_init_dataloader); without, the dataloader draws the rows
     task_sampler: TaskSampler | None = None
     _defer_window_commit: bool = False
+    _next_prompt: TensorDict | None = None
 
     def __init__(self, config: DictConfig) -> None:
         # trainer.v1.trainer_mode names the verl trainer whose config a run reads: the one this trainer extends
@@ -190,6 +191,8 @@ class PearTrainerMixin(SessionCapMixin):
         super().__init__(config)
         # restored in-flight prompt groups the refill sends first, under the session cap
         self._reissue_queue: list[RestoredGroup] = []
+        # head-of-line prompt held when its tool is at session_cap, so no sampled prompt is ever dropped
+        self._next_prompt: TensorDict | None = None
         # the trajectories the transfer queue held at the checkpoint this launch resumed from (_load_checkpoint)
         self._restored_keys: set[str] = set()
         # the launch's progress tracker, which the runner claimed as the launch began (PearTaskRunner.run)
@@ -231,6 +234,7 @@ class PearTrainerMixin(SessionCapMixin):
         )
         # the replay buffer, built before the dataset, hands the sampler the outcome of each group it judges
         self.replay_buffer.record_group = self.task_sampler.record_group
+        self.replay_buffer.record_failure = self.task_sampler.record_failure
         logger.info(
             "Task sampling over the %d tasks of %s; the rows of %s drawn uniformly",
             len(self.task_sampler.tasks),
@@ -458,23 +462,26 @@ class PearTrainerMixin(SessionCapMixin):
             batch = self._next_train_batch(free_session_n // rollout_n)
             return len(reissue_groups) + self._submit_batch_to_rollout(batch)
 
-        # fresh prompts one at a time (an async dataloader fetches single prompts): one whose tool has no room is
-        # skipped, to come again in a later pass of the dataloader; at most num_prompts are skipped, the next refill
-        # goes on. Warm-window draws only commit when accepted so skipped rows never burn or rotate active warm slots.
-        rows, skipped_n = [], 0
+        # fresh prompts one at a time in exact sampler order: if the next prompt's tool has no room, hold it at the
+        # head of the line and stop refilling instead of dropping it and letting uncapped tools steal its slot.
+        # Warm-window draws only commit when actually dispatched so a held prompt never burns a slot before launch.
+        rows = []
         self._defer_window_commit = True
         try:
-            while free_session_n >= rollout_n and skipped_n < num_prompts:
-                row = self._fetch_one_gen_batch()
-                if self._take_tool_room(free_sessions_by_tool, self._tool_selections(row)[0], rollout_n):
-                    if self.task_sampler is not None:
-                        extra_info = tu.get(row, "extra_info")
-                        row_index = extra_info[0]["index"] if isinstance(extra_info, list) else extra_info["index"]
-                        self.task_sampler.commit_window_row(int(row_index))
-                    rows.append(row)
-                    free_session_n -= rollout_n
-                else:
-                    skipped_n += 1
+            while free_session_n >= rollout_n:
+                if self._next_prompt is None:
+                    self._next_prompt = self._fetch_one_gen_batch()
+                if not self._take_tool_room(
+                    free_sessions_by_tool, self._tool_selections(self._next_prompt)[0], rollout_n
+                ):
+                    break
+                if self.task_sampler is not None:
+                    extra_info = tu.get(self._next_prompt, "extra_info")
+                    row_index = extra_info[0]["index"] if isinstance(extra_info, list) else extra_info["index"]
+                    self.task_sampler.commit_window_row(int(row_index))
+                rows.append(self._next_prompt)
+                self._next_prompt = None
+                free_session_n -= rollout_n
         finally:
             self._defer_window_commit = False
 

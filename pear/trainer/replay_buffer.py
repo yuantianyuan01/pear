@@ -48,8 +48,9 @@ class PearReplayBuffer(ReplayBufferAsync):
         self.max_inflight_sessions = max_inflight_sessions
         self.max_inflight_sessions_by_tool = dict(max_inflight_sessions_by_tool or {})
         self.raise_run_fault = raise_run_fault  # raises the fault of the rollout that ends the run, once there is one
-        # TaskSampler.record_group, which a trainer with task sampling wires once it built its sampler; None without
+        # TaskSampler.record_group / record_failure, which a trainer with task sampling wires once built; None without
         self.record_group: Callable[..., None] | None = None
+        self.record_failure: Callable[[int], None] | None = None
         super().__init__(**replay_buffer_kwargs)
 
         # partition_id => {prompt_key: the tools its row selects}, which the session cap per tool counts it under
@@ -162,6 +163,20 @@ class PearReplayBuffer(ReplayBufferAsync):
                 self.record_group(self.prompt_tasks[partition_id][uid], values)
             else:
                 self.record_group(self.prompt_tasks[partition_id][uid], values, row_index=row_index)
+
+    def _evict_terminal_groups(
+        self,
+        global_steps: int,
+        partition_id: str,
+        eviction_reasons: tuple[set[str], set[str], set[str], Counter],
+    ) -> tuple[set[str], int, int, dict]:
+        _stale_uids, _dapo_uids, failed_uids, _dapo_counts = eviction_reasons
+        if self.record_failure is not None and partition_id != "val":
+            for uid in failed_uids:
+                row_index = self.prompt_rows[partition_id].get(uid)
+                if row_index is not None:
+                    self.record_failure(row_index)
+        return super()._evict_terminal_groups(global_steps, partition_id, eviction_reasons)
 
     def _refill_evicted(self, evicted_uids: set[str]) -> None:
         # with a session cap, finished and evicted groups alike free room that _refill_free_room refills up to the cap
