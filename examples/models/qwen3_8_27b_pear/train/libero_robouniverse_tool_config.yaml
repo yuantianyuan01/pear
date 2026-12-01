@@ -10,7 +10,7 @@ tools:
       # its servers: one per slot the rollout (or colocated) machines offer as libero (scripts/start_ray_node.sh)
       log_dir: ${oc.env:PEAR_LOG_DIR}  # the servers' logs and the tool's call log (the recipe: $RUN/sim)
       processes_per_server: 10  # an episode each
-      response_budget: 160000
+      response_budget: null  # null: follow the run's MAX_RESPONSE
   - class_name: pear.envs.tool.EnvironmentTool
     config:
       type: native
@@ -31,4 +31,4 @@ tools:
       # 1024 tokens for its answer (PearAgentLoop.THINK_CLOSE); LIBERO's turns think without a cap
       turn_think_cap: 6144
       turn_answer_allowance: 1024
-      response_budget: 160000
+      response_budget: null  # null: follow the run's MAX_RESPONSE
