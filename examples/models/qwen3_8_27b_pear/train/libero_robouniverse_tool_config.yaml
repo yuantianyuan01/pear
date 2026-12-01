@@ -25,6 +25,7 @@ tools:
       # same-case warm process reuse: 8 parallel Kit processes per group reused across up to 8 groups (~8x throughput)
       episodes_per_process: ${oc.env:ROBOUNIVERSE_EPISODES_PER_PROCESS,8}
       processes_per_case: ${oc.env:ROBOUNIVERSE_PROCESSES_PER_CASE,8}
+      session_cap_multiplier: ${oc.env:ROBOUNIVERSE_SESSION_CAP_MULTIPLIER,1.0}
       log_dir: ${oc.env:PEAR_LOG_DIR}  # the servers' logs and the tool's call log (the recipe: $RUN/sim)
       # a turn thinks 6144 tokens at most: one that reaches them gets a forced close of its thinking, untrained, then
       # 1024 tokens for its answer (PearAgentLoop.THINK_CLOSE); LIBERO's turns think without a cap

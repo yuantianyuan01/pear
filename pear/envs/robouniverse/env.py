@@ -149,8 +149,13 @@ class RoboUniverseFrankaEnv(StatefulEnv):
 
     @classmethod
     def session_cap(cls, config: dict[str, Any]) -> int:
-        # exact physical Kit process count across all simulator GPUs: matches 8-way parallel groups with zero queuing
-        return int(config["server_n"]) * int(config["processes_per_gpu"])
+        # physical Kit process count across all simulator GPUs, optionally oversubscribed (>1.0) via
+        # session_cap_multiplier so each warm case keeps a small queue to refill freed warm processes immediately
+        base = int(config["server_n"]) * int(config["processes_per_gpu"])
+        multiplier = float(config["session_cap_multiplier"]) if "session_cap_multiplier" in config else 1.0
+        if multiplier <= 0.0:
+            raise ValueError(f"session_cap_multiplier={multiplier}: must be > 0")
+        return max(1, round(base * multiplier))
 
     @classmethod
     def server_resources(cls, config: dict[str, Any], index: int) -> dict[str, Any]:
