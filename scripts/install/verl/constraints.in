@@ -190,12 +190,14 @@ pip==26.2.1
 platformdirs==4.12.4
 pluggy==1.6.0
 pre-commit==4.6.2
+prettytable==3.19.0
 prometheus-client==0.24.1
 prometheus-fastapi-instrumentator==8.1.0
 propcache==0.5.4
 proto-plus==1.29.0
 protobuf==6.33.6
 psutil==7.2.2
+pwinput==1.0.3
 py-cpuinfo==9.0.0
 py-spy==0.4.2
 pyarrow==25.0.1
@@ -209,10 +211,12 @@ pydantic-core==2.50.0
 pydantic-extra-types==2.11.1
 pydantic-settings==2.15.0
 pydantic==2.14.0
+pyecharts==2.1.0
 pygments==2.21.0
 pyjwt==2.15.1
 pylatexenc==2.11
 pynvvideocodec==2.0.4
+pyroaring==1.0.3
 pytest-asyncio==1.4.0
 pytest==9.1.1
 python-dateutil==2.9.0.post0
@@ -241,6 +245,7 @@ setproctitle==1.3.8
 setuptools-scm==10.3.4
 setuptools==80.10.2
 shellingham==1.5.4
+simplejson==4.3.0
 six==1.17.0
 smart-open==8.0.2
 sniffio==1.3.1
@@ -248,6 +253,7 @@ sortedcontainers==2.4.0
 sse-starlette==3.5.0
 starlette==1.7.0
 supervisor==4.3.0
+swanlab==0.10.6
 sympy==1.14.0
 tabulate==0.10.0
 tensorboard-data-server==0.7.2
@@ -278,7 +284,9 @@ vcs-versioning==2.6.0
 virtualenv==21.14.5
 vllm==0.34.0
 wandb==0.31.0
+watchdog==7.1.1
 watchfiles==1.3.0
+wcwidth==0.9.5
 websockets==17.2
 werkzeug==3.1.9
 wheel==0.48.0

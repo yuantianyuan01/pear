@@ -18,7 +18,7 @@ dependencies = []
 # qwen-vl-utils (the agent loop's images) and the tests
 verl = [
     "torch", "torchvision", "torchaudio", "vllm", "cupy-cuda13x", "flash-linear-attention", "aiohttp", "qwen-vl-utils",
-    "pytest", "pytest-asyncio",
+    "swanlab", "pytest", "pytest-asyncio",
 ]
 # what a GPU machine adds to it: the CUDA compiler with its headers, FlashInfer's precompiled kernels, and the tools
 # of the source builds (without ninja a build compiles one file at a time)
